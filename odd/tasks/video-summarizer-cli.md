@@ -16,6 +16,12 @@ Branch: `feature/video-summarizer-cli` (repo currently has no commits). Delivery
 - **S9 — Output formats.** Markdown contains `## Executive Summary`, `## Timestamps` with `- [MM:SS] description` bullets, and `## Key Conclusions` with exactly 3 numbered items. JSON contains `executive_summary`, `timestamps[{time, description}]`, and `conclusions` (exactly 3). Times are normalized to `MM:SS`.
 - **S10 — CLI.** `python -m src.cli.main SOURCE [--mode transcript|multimodal] [--format markdown|json] [--output PATH]`. Success exits `0`. Domain errors (`InvalidPathError`, `BrokenUrlError`, `NoAudioStreamError`, `ProviderError`) exit non-zero with a one-line `error: ...` on stderr and no traceback. `--output` writes the rendered document to a file instead of stdout.
 - **S11 — Pipeline.** `VideoSummarizerService.run(source, mode)` ingests, enforces the transcript audio requirement, summarizes, formats, and always cleans temporary files, including when the provider fails.
+- **S12 — Generic URL ingestion.** Any `http(s)` URL supported by `yt-dlp` (YouTube, Twitter/X, and others) is accepted, not only YouTube. Duration comes from the downloader metadata when available. A non-URL string stays local; an unreachable or unsupported URL raises `BrokenUrlError`.
+- **S13 — Long transcript map-reduce.** Transcripts longer than `TRANSCRIPT_CHUNK_CHARS` (default 12000) are split into overlapping timestamped chunks. Each chunk is summarized into partial JSON, then a final reduce call produces the `SummaryResult` with exactly 3 conclusions. Short transcripts keep the single-call path.
+- **S14 — Long multimodal segmentation.** Videos longer than `MULTIMODAL_SEGMENT_SECONDS` (default 1800) are split with `ffmpeg` into time segments, each segment is summarized through the Files API, and a final reduce call combines them. Segment files are always cleaned.
+- **S15 — Local web app.** A FastAPI app serves an intuitive single-page UI and a job API: `GET /`, `POST /api/jobs`, `GET /api/jobs/{id}`, `POST /api/upload`, `GET /api/health`. Long jobs run in a background executor and expose `queued`/`running`/`done`/`error`, a human-readable stage, the rendered output, and the error message.
+- **S16 — Progress reporting.** The pipeline and providers accept a progress callback and emit stages (`Ingesting`, `Transcribing`, `Summarizing chunk i/n`, `Combining partial summaries`, `Formatting output`). The web job store exposes the latest stage.
+- **S17 — Web dependencies and docs.** `requirements.txt` adds `fastapi`, `uvicorn`, and `python-multipart`; `requirements-dev.txt` adds `httpx` for `TestClient`. `README.md` documents how to run the web app.
 
 ## Tasks
 
@@ -27,6 +33,12 @@ Branch: `feature/video-summarizer-cli` (repo currently has no commits). Delivery
 | T4 | S9, S11 | inline | done | `tests/test_formatters.py` (3), `tests/test_pipeline.py` (4) |
 | T5 | S10 | inline | done | `tests/test_cli.py` (7) |
 | T6 | S1-S11 | inline | done | `pytest`: 46 passed; CLI `--help` exit 0; missing file exit 2; `npm test`: 15 passed |
+| T7 | S12 | inline | done | `tests/test_ingestor.py`: URL/factory/Twitter/duration tests |
+| T8 | S13 | inline | done | `tests/test_chunking.py` (4), `tests/test_providers.py` chunk tests |
+| T9 | S14 | inline | done | `tests/test_providers.py` segmented multimodal test |
+| T10 | S15, S16 | inline | done | `tests/test_web.py` (7), `tests/test_pipeline.py` progress tests |
+| T11 | S17 | inline | done | `requirements*.txt`, `.env.example`, `README.md` |
+| T12 | S12-S17 | inline | done | `pytest`: 73 passed; compileall exit 0; app import OK |
 
 ## Log
 
@@ -72,3 +84,13 @@ Added the Python usage section to `README.md`. Mirrored this document to Engram 
 ### L7 — Work-unit commit (2026-12-08)
 
 Committed the feature on `feature/video-summarizer-cli` as `01a15bf` (`feat: add Python video summarizer CLI`). The pre-existing Node.js files and `README.md` stayed outside the commit because the repository has no baseline commit and they are unrelated untracked work; the README change remains in the working tree.
+
+### L8 — Functional app extension (2026-12-08)
+
+User asked for a functional, intuitive app that handles videos longer than 1 hour and URLs from YouTube, Twitter/X, MP4, etc., and authorized asking for external resources. Decision: local FastAPI web app with a background job API, generic `yt-dlp` URL ingestion, transcript map-reduce chunking, and multimodal time segmentation. No external GitHub repository is required; everything comes from PyPI plus `ffmpeg`. New specs S12-S17 and tasks T7-T12 added. Test-first applies to every new rule.
+
+### L9 - Extension implemented (2026-12-08)
+
+Implemented S12-S17. Generic URL ingestion (`UrlIngestor`, `is_supported_url`, `YouTubeIngestor` kept as alias), transcript map-reduce (`src/providers/chunking.py`), multimodal segmentation (`src/providers/segmentation.py`), provider progress reporting, and the FastAPI app (`src/web/app.py`) with a background job API and single-page UI. Web deps added to `requirements.txt`/`requirements-dev.txt`, long-video tuning documented in `.env.example` and `README.md`.
+
+Evidence: `pytest` 73 passed; `compileall` exit 0; `from src.web.app import app` imports (title `Video Summarizer`, version `1.0.0`). Real media runs still need `ffmpeg`/`ffprobe` on PATH and API keys.

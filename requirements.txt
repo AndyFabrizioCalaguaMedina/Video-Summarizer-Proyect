@@ -15,3 +15,8 @@ openai>=1.58.0
 
 # .env loading for the CLI
 python-dotenv>=1.0.1
+
+# Local web app (FastAPI + uploads)
+fastapi>=0.115.0
+uvicorn>=0.30.0
+python-multipart>=0.0.9

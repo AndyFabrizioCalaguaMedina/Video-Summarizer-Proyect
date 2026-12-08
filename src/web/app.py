@@ -1,0 +1,328 @@
+"""Local FastAPI web app with a background job API."""
+
+import tempfile
+import threading
+import time
+import uuid
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from fastapi import FastAPI, File, HTTPException, UploadFile
+from fastapi.responses import HTMLResponse
+from pydantic import BaseModel
+
+from src.ingestor.factory import create_ingestor
+from src.providers.base import ProviderConfig
+from src.providers.factory import ProviderFactory
+from src.summarizer.errors import AppError
+from src.summarizer.formatters import JsonFormatter, MarkdownFormatter
+from src.summarizer.pipeline import VideoSummarizerService
+
+
+class SummarizeRequest(BaseModel):
+    source: str
+    mode: str = "transcript"
+    output_format: str = "markdown"
+
+
+@dataclass
+class Job:
+    id: str
+    status: str = "queued"
+    stage: str = "Queued"
+    output: str | None = None
+    error: str | None = None
+    created_at: float = field(default_factory=time.time)
+
+
+class JobStore:
+    def __init__(self):
+        self._jobs: dict[str, Job] = {}
+        self._lock = threading.Lock()
+
+    def create(self) -> Job:
+        job = Job(id=uuid.uuid4().hex)
+        with self._lock:
+            self._jobs[job.id] = job
+        return job
+
+    def update(self, job_id: str, **changes) -> None:
+        with self._lock:
+            job = self._jobs.get(job_id)
+            if job is None:
+                return
+            for key, value in changes.items():
+                setattr(job, key, value)
+
+    def get(self, job_id: str) -> Job | None:
+        with self._lock:
+            return self._jobs.get(job_id)
+
+    @staticmethod
+    def as_dict(job: Job) -> dict:
+        return {
+            "job_id": job.id,
+            "status": job.status,
+            "stage": job.stage,
+            "output": job.output,
+            "error": job.error,
+        }
+
+
+def default_service_factory(source, mode, output_format, progress):
+    config = ProviderConfig.from_env()
+    ingestor = create_ingestor(source, ffprobe_path=config.ffprobe_path)
+    provider_factory = lambda: ProviderFactory.create(mode, config)
+    formatter = JsonFormatter() if output_format == "json" else MarkdownFormatter()
+    return VideoSummarizerService(ingestor, provider_factory, formatter)
+
+
+def create_app(service_factory=None) -> FastAPI:
+    service_factory = service_factory or default_service_factory
+    app = FastAPI(title="Video Summarizer", version="1.0.0")
+    store = JobStore()
+    executor = ThreadPoolExecutor(max_workers=2)
+    app.state.store = store
+    app.state.executor = executor
+
+    def run_job(job_id, source, mode, output_format):
+        store.update(job_id, status="running", stage="Ingesting source")
+
+        def report(message):
+            store.update(job_id, stage=message)
+
+        try:
+            service = service_factory(source, mode, output_format, report)
+            output = service.run(source, mode=mode, progress=report)
+            store.update(
+                job_id, status="done", stage="Completed", output=output
+            )
+        except AppError as exc:
+            store.update(job_id, status="error", stage="Failed", error=str(exc))
+        except Exception as exc:
+            store.update(
+                job_id,
+                status="error",
+                stage="Failed",
+                error=f"Unexpected error: {exc}",
+            )
+
+    @app.get("/", response_class=HTMLResponse)
+    def index():
+        return INDEX_HTML
+
+    @app.get("/api/health")
+    def health():
+        return {"status": "ok"}
+
+    @app.post("/api/jobs")
+    def create_job(request: SummarizeRequest):
+        if request.mode not in ("transcript", "multimodal"):
+            raise HTTPException(400, "mode must be transcript or multimodal")
+        if request.output_format not in ("markdown", "json"):
+            raise HTTPException(400, "output_format must be markdown or json")
+        job = store.create()
+        executor.submit(
+            run_job,
+            job.id,
+            request.source,
+            request.mode,
+            request.output_format,
+        )
+        return store.as_dict(job)
+
+    @app.get("/api/jobs/{job_id}")
+    def get_job(job_id: str):
+        job = store.get(job_id)
+        if job is None:
+            raise HTTPException(404, "job not found")
+        return store.as_dict(job)
+
+    @app.post("/api/upload")
+    async def upload(file: UploadFile = File(...)):
+        suffix = Path(file.filename or "upload.mp4").suffix or ".mp4"
+        target_dir = Path(tempfile.mkdtemp(prefix="video-upload-"))
+        target = target_dir / f"upload{suffix}"
+        target.write_bytes(await file.read())
+        return {"path": str(target), "filename": file.filename}
+
+    return app
+
+
+INDEX_HTML = """<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Video Summarizer</title>
+  <style>
+    :root { color-scheme: light dark; --accent: #2563eb; --bg: #0f172a; }
+    * { box-sizing: border-box; }
+    body { margin: 0; font-family: system-ui, -apple-system, Segoe UI, sans-serif; background: #f8fafc; color: #0f172a; }
+    main { max-width: 860px; margin: 0 auto; padding: 32px 20px 64px; }
+    h1 { margin: 0 0 8px; font-size: 2rem; }
+    p.sub { margin: 0 0 24px; color: #475569; }
+    form { background: #fff; border: 1px solid #e2e8f0; border-radius: 14px; padding: 20px; display: grid; gap: 14px; }
+    label { font-weight: 600; font-size: 0.9rem; }
+    input[type=text], select { width: 100%; padding: 10px 12px; border: 1px solid #cbd5e1; border-radius: 8px; font-size: 1rem; background: #fff; }
+    .row { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+    button { padding: 11px 18px; border: 0; border-radius: 8px; background: var(--accent); color: #fff; font-size: 1rem; font-weight: 600; cursor: pointer; }
+    button:disabled { opacity: 0.6; cursor: wait; }
+    #status { min-height: 24px; margin-top: 18px; font-weight: 600; color: #1d4ed8; }
+    #error { margin-top: 12px; padding: 12px; border-radius: 8px; background: #fef2f2; color: #b91c1c; display: none; white-space: pre-wrap; }
+    #result-card { margin-top: 24px; background: #fff; border: 1px solid #e2e8f0; border-radius: 14px; padding: 20px; display: none; }
+    pre { margin: 0; white-space: pre-wrap; word-break: break-word; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.9rem; }
+    .actions { margin-top: 14px; display: flex; gap: 10px; }
+    .hint { color: #64748b; font-size: 0.85rem; }
+    @media (max-width: 620px) { .row { grid-template-columns: 1fr; } }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>Video Summarizer</h1>
+    <p class="sub">Paste a YouTube, Twitter/X or any yt-dlp URL, or upload an MP4. Long videos are summarized in chunks.</p>
+    <form id="form">
+      <div>
+        <label for="source">Video URL</label>
+        <input id="source" type="text" placeholder="https://youtu.be/... or https://x.com/.../status/..." />
+      </div>
+      <div>
+        <label for="file">Or upload a video file</label>
+        <input id="file" type="file" accept="video/*,.mkv,.webm,.mov" />
+        <p class="hint">The local path is used when no URL is provided.</p>
+      </div>
+      <div class="row">
+        <div>
+          <label for="mode">Mode</label>
+          <select id="mode">
+            <option value="transcript">transcript (audio + text LLM)</option>
+            <option value="multimodal">multimodal (Gemini video)</option>
+          </select>
+        </div>
+        <div>
+          <label for="format">Format</label>
+          <select id="format">
+            <option value="markdown">Markdown</option>
+            <option value="json">JSON</option>
+          </select>
+        </div>
+      </div>
+      <button id="submit" type="submit">Summarize</button>
+    </form>
+    <div id="status"></div>
+    <div id="error"></div>
+    <section id="result-card">
+      <h2>Result</h2>
+      <pre id="result"></pre>
+      <div class="actions"><button id="download" type="button">Download</button></div>
+    </section>
+  </main>
+  <script>
+    const form = document.getElementById('form');
+    const statusEl = document.getElementById('status');
+    const errorEl = document.getElementById('error');
+    const resultCard = document.getElementById('result-card');
+    const resultEl = document.getElementById('result');
+    const submit = document.getElementById('submit');
+    let currentOutput = '';
+    let currentFormat = 'markdown';
+
+    function setStatus(text) { statusEl.textContent = text; }
+    function showError(text) {
+      errorEl.textContent = text;
+      errorEl.style.display = 'block';
+    }
+    function clearError() {
+      errorEl.textContent = '';
+      errorEl.style.display = 'none';
+    }
+
+    form.addEventListener('submit', async (event) => {
+      event.preventDefault();
+      clearError();
+      resultCard.style.display = 'none';
+      submit.disabled = true;
+      const sourceInput = document.getElementById('source').value.trim();
+      const fileInput = document.getElementById('file');
+      const mode = document.getElementById('mode').value;
+      currentFormat = document.getElementById('format').value;
+      let source = sourceInput;
+
+      try {
+        if (fileInput.files.length > 0) {
+          setStatus('Uploading file...');
+          const data = new FormData();
+          data.append('file', fileInput.files[0]);
+          const upload = await fetch('/api/upload', { method: 'POST', body: data });
+          if (!upload.ok) throw new Error(await upload.text());
+          source = (await upload.json()).path;
+        }
+        if (!source) throw new Error('Provide a URL or choose a file.');
+
+        setStatus('Queued...');
+        const response = await fetch('/api/jobs', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ source, mode, output_format: currentFormat }),
+        });
+        if (!response.ok) throw new Error(await response.text());
+        const job = await response.json();
+        poll(job.job_id);
+      } catch (error) {
+        submit.disabled = false;
+        setStatus('');
+        showError(error.message);
+      }
+    });
+
+    async function poll(jobId) {
+      try {
+        const response = await fetch('/api/jobs/' + jobId);
+        if (!response.ok) throw new Error(await response.text());
+        const job = await response.json();
+        setStatus(job.stage + (job.status === 'running' ? '...' : ''));
+        if (job.status === 'done') {
+          currentOutput = job.output || '';
+          resultEl.textContent = currentOutput;
+          resultCard.style.display = 'block';
+          setStatus('Completed');
+          submit.disabled = false;
+          return;
+        }
+        if (job.status === 'error') {
+          showError(job.error || 'The job failed.');
+          setStatus('');
+          submit.disabled = false;
+          return;
+        }
+        setTimeout(() => poll(jobId), 1500);
+      } catch (error) {
+        showError(error.message);
+        setStatus('');
+        submit.disabled = false;
+      }
+    }
+
+    document.getElementById('download').addEventListener('click', () => {
+      const extension = currentFormat === 'json' ? 'json' : 'md';
+      const blob = new Blob([currentOutput], { type: 'text/plain;charset=utf-8' });
+      const link = document.createElement('a');
+      link.href = URL.createObjectURL(blob);
+      link.download = 'summary.' + extension;
+      link.click();
+      URL.revokeObjectURL(link.href);
+    });
+  </script>
+</body>
+</html>
+"""
+
+
+app = create_app()
+
+
+if __name__ == "__main__":
+    import uvicorn
+
+    uvicorn.run(app, host="127.0.0.1", port=8000)
