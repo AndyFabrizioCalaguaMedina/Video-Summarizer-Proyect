@@ -50,9 +50,9 @@ Branch: `feature/video-summarizer-cli` (repo currently has no commits). Delivery
 | T15 | S20 | delegated (antigravity) | done | `#qa-form`/`#qa-answers` in `INDEX_HTML` |
 | T16 | S18-S20 | delegated (antigravity) | done | `pytest` 96 passed; independent probe 26/26 |
 | T17 | S21 | delegated (antigravity) | done | `src/web/markdown.py`; 105 passed; probe 29/29 (`3dfb7cd`) |
-| T18 | S22 | delegated (antigravity) | pending | explicit Whisper language + detected-language progress |
-| T19 | S23 | delegated (antigravity) | pending | cross-language query expansion in Q&A retrieval |
-| T20 | S22-S23 | delegated (antigravity) | pending | suite green + real end-to-end rerun |
+| T18 | S22 | delegated (antigravity) | done | `whisper_language`, `--whisper-language`, progress stage; probe 10/10 (`bd5d8e4`) |
+| T19 | S23 | delegated (antigravity) | done | `_expand_keywords` + retry; probe 19/19 (`bd5d8e4`) |
+| T20 | S22-S23 | delegated (antigravity) | done | 115 passed; real run 10/10 with Spanish questions over an English transcript |
 
 ## Log
 
@@ -169,3 +169,19 @@ The CLI in `transcript` mode succeeded end to end with exit 0 and produced a cor
 S22 and S23 record the fixes: an explicit `WHISPER_LANGUAGE` with the detected language and confidence surfaced in the progress stage, and an LLM keyword expansion that runs only when lexical retrieval finds nothing and degrades to the normal not-found answer on any failure.
 
 Both defects were invisible to 105 green tests because every test fakes the transcriber and the retrieval inputs. The lesson is recorded deliberately: a suite that fakes the provider proves the wiring, not the behavior of the real model.
+
+### L16 — Both defects fixed and proven against the real model (2026-12-08)
+
+antigravity delivered `bd5d8e4`: `ProviderConfig.whisper_language` from `WHISPER_LANGUAGE` with `auto`/empty meaning detection, the detected language and confidence reported in the progress stage, `--whisper-language CODE`, and `QuestionAnswerer._expand_keywords`, which runs only when lexical retrieval is empty, samples at most 2000 characters of chunks, and degrades to the normal not-found answer on an empty list, invalid JSON, or any provider failure. Suite went from 105 to 115 passed.
+
+The parent verified in two layers. A probe with fakes ran 29 checks: cross-language retrieval with a fake expansion, an off-topic question that must stay not found and must not call the answer LLM, four degradation paths, the 2000 character sample bound, no expansion when lexical retrieval already hits, and the config and transcriber wiring for both the explicit and automatic language paths.
+
+The first probe run taught something worth recording: the Spanish question "Cual es el presupuesto de marketing?" is NOT cross-language at all, because `marketing` is a cognate that overlaps the English transcript. The real gap needs a question with no shared root, so the probe now uses "Cuanto dinero hay para publicidad?" and "Cuando es la fecha de lanzamiento?", and both fail lexically while the cognate one succeeds.
+
+Then the real run, with `WHISPER_LANGUAGE=en`, the real Whisper model, the real Gemini key, and the 20 second video. The transcript came out correct, the summary reported `$100,000`, `March 15th`, and the second-quarter engineering plans, and three Spanish questions behaved exactly as specified:
+
+- "Cual es la fecha de lanzamiento del producto?" answered "La fecha de lanzamiento del producto es el 15 de marzo." with citation `[00:09] The product launch date is March 15th.`
+- "Cuanto dinero hay para publicidad?" answered "El presupuesto de marketing para el proximo año es de $100,000." with citation `[00:04] The marketing budget for next year is $100,000.`
+- "Cual es la receta del pan de masa madre?" returned `found: false` with no citations.
+
+Ten checks, zero failures. The cross-language path works against the real model, not only against a fake.
