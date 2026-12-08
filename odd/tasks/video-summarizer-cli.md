@@ -25,6 +25,7 @@ Branch: `feature/video-summarizer-cli` (repo currently has no commits). Delivery
 - **S18 — Q&A evidence per job.** Every completed job keeps the evidence needed to answer questions: the timestamped transcript for `transcript` jobs, and the partial segment summaries plus the final summary for `multimodal` jobs. A job that ends in `error` keeps no evidence. Evidence lives in memory with its job and is dropped with it.
 - **S19 — Question answering.** `POST /api/jobs/{job_id}/ask` with `{"question": "..."}` returns `{"answer": str, "citations": [{"time": "MM:SS", "quote": str}], "grounding": "transcript" | "summary", "found": bool}`. Unknown job returns `404`; a job whose status is not `done` returns `409`; an empty or whitespace-only question returns `400`. Answers are grounded only in the job's evidence: the relevant excerpts are selected by keyword overlap over the timestamped chunks, with no new dependency, and the model is instructed to answer only from those excerpts. When the excerpts do not contain the answer, `found` is `false` and the answer says so instead of inventing content. `grounding` reports which evidence was used, so the user knows a multimodal answer comes from segment summaries and not from the raw video.
 - **S20 — Minimal question UI.** The single page gains, under a finished result, one question field and the list of answers with their timestamp citations. No new framework, no build step, and no other change to the page.
+- **S21 — Readable, minimal UI.** The result is rendered as HTML instead of raw text when the output format is Markdown. A pure function `render_markdown(text)` in `src/web/markdown.py`, with no new dependency, supports `#`-`####` headings, `-`/`*` bullet lists, `1.` ordered lists, `**bold**`, `` `code` ``, and fenced code blocks, and HTML-escapes every input character before adding any markup, so a transcript containing `<script>` can never execute. `GET /api/jobs/{id}` keeps `output` as the untouched raw text and adds `output_html`, which is the rendered HTML for Markdown output and `null` for JSON output. The page shows the rendered result, keeps `Download` producing the raw text, and shows the raw text for JSON. All user-facing labels use plain language instead of internal jargon: the modes are described by what they do and their tradeoff, not by their implementation. The status line is `aria-live="polite"`, the error box is `role="alert"`, every control has a label, and the layout stays a single column under 620px. Still one page, no framework, no build step, no CDN.
 
 ## Tasks
 
@@ -42,10 +43,11 @@ Branch: `feature/video-summarizer-cli` (repo currently has no commits). Delivery
 | T10 | S15, S16 | inline | done | `tests/test_web.py` (7), `tests/test_pipeline.py` progress tests |
 | T11 | S17 | inline | done | `requirements*.txt`, `.env.example`, `README.md` |
 | T12 | S12-S17 | inline | done | `pytest`: 73 passed; compileall exit 0; app import OK |
-| T13 | S18 | delegated (antigravity) | pending | evidence kept per job |
-| T14 | S19 | delegated (antigravity) | pending | ask endpoint + retrieval tests |
-| T15 | S20 | delegated (antigravity) | pending | minimal question UI |
-| T16 | S18-S20 | delegated (antigravity) | pending | full pytest green + manual smoke |
+| T13 | S18 | delegated (antigravity) | done | evidence per job in `Job.evidence` (`0b380b4`) |
+| T14 | S19 | delegated (antigravity) | done | `src/providers/qa.py`, ask endpoint; 96 passed (`ad62eda`) |
+| T15 | S20 | delegated (antigravity) | done | `#qa-form`/`#qa-answers` in `INDEX_HTML` |
+| T16 | S18-S20 | delegated (antigravity) | done | `pytest` 96 passed; independent probe 26/26 |
+| T17 | S21 | delegated (antigravity) | pending | markdown renderer + readable minimal UI |
 
 ## Log
 
@@ -132,3 +134,19 @@ Context before delegating: antigravity had already installed ffmpeg, created a r
 New specs S18-S20 and tasks T13-T16. Route: delegated to the `antigravity` terminal in herdr (t6), because the user explicitly asked for that handoff; the parent keeps the feature document, verification, and git commits.
 
 Design constraints recorded in the specs: evidence per job, keyword retrieval over timestamped chunks with no new dependency, `found: false` instead of invented answers, explicit `grounding` field, and a minimal UI addition.
+
+### L13 - Question answering delivered and corrected (2026-12-08)
+
+antigravity implemented S18-S20 in `0b380b4`: per-job evidence, `retrieve_excerpts`, `QuestionAnswerer`, `POST /api/jobs/{job_id}/ask` with 404/409/400/502, and the question UI. The suite went from 79 to 94 passed.
+
+The parent did not accept the report on trust. An independent probe written outside the repo, run against the real app with fakes, covered 26 contract checks: happy path, transcript and summary grounding, the three error codes, a failed job keeping no evidence, a missing API key surfacing as 502 with an actionable message, retrieval units, provider JSON validation, and the UI markers. Three checks failed.
+
+The defect: `_tokenize` did not filter Spanish two-letter function words, and it fell back to the unfiltered token set when filtering emptied it. `retrieve_excerpts` on the question "cual es la receta del pan de masa madre" against the single chunk "hablamos del presupuesto anual de marketing" returned that chunk, because the only overlap was the word "de". An off-topic question therefore "found" evidence about budgets and the endpoint answered `found: true`, exactly what S19 forbids.
+
+Sent back to antigravity as a correction round with the reproduction. `ad62eda` completes the stopword set for English and Spanish, removes the unfiltered fallback, and drops tokens present in more than half the chunks because a ubiquitous token cannot discriminate. Regression tests added. The probe then reported 26/26 and the suite 96 passed.
+
+### L14 - Make the web page easy to understand and minimal (2026-12-08)
+
+User asked to delegate to antigravity, with tests, so the app is functional and the web is easy to understand and minimalist. The Q&A work above covered the functional part. The remaining gap is presentation: the result was shown as raw Markdown inside a `<pre>`, and the mode selector exposed internal jargon ("transcript (audio + text LLM)", "multimodal (Gemini video)") that means nothing to the person using the app.
+
+S21 and T17 record the fix: a dependency-free `render_markdown` that escapes first and then adds markup, an additive `output_html` field, plain-language mode descriptions, accessible status and error regions, and the same single page without framework or build step. Tests target the renderer directly, so the behavior is verifiable without a JS toolchain.
