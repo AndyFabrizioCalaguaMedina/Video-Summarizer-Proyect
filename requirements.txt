@@ -1,0 +1,17 @@
+# Runtime dependencies for the Video Summarizer CLI.
+# Install with: .venv\Scripts\python.exe -m pip install -r requirements.txt
+
+# Local file / YouTube ingestion
+yt-dlp>=2024.12.13
+
+# Transcript mode
+faster-whisper>=1.1.0
+
+# Multimodal mode and default text LLM (official Google SDK)
+google-genai>=1.0.0
+
+# Optional DeepSeek text LLM through the OpenAI-compatible API
+openai>=1.58.0
+
+# .env loading for the CLI
+python-dotenv>=1.0.1
