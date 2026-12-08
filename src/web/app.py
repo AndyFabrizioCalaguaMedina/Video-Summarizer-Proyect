@@ -21,6 +21,7 @@ from src.providers.qa import JobEvidence, QuestionAnswerer
 from src.summarizer.errors import AppError
 from src.summarizer.formatters import JsonFormatter, MarkdownFormatter
 from src.summarizer.pipeline import VideoSummarizerService
+from src.web.markdown import render_markdown
 
 
 class SummarizeRequest(BaseModel):
@@ -39,6 +40,7 @@ class Job:
     status: str = "queued"
     stage: str = "Queued"
     output: str | None = None
+    output_html: str | None = None
     error: str | None = None
     evidence: JobEvidence | None = None
     created_at: float = field(default_factory=time.time)
@@ -92,6 +94,7 @@ class JobStore:
             "status": job.status,
             "stage": job.stage,
             "output": job.output,
+            "output_html": job.output_html,
             "error": job.error,
         }
 
@@ -147,16 +150,25 @@ def create_app(service_factory=None, qa_factory=None) -> FastAPI:
             service = service_factory(source, mode, output_format, report)
             output = service.run(source, mode=mode, progress=report)
             evidence = getattr(service, "last_evidence", None)
+            output_html = (
+                render_markdown(output) if output_format == "markdown" else None
+            )
             store.update(
                 job_id,
                 status="done",
                 stage="Completed",
                 output=output,
+                output_html=output_html,
                 evidence=evidence,
             )
         except AppError as exc:
             store.update(
-                job_id, status="error", stage="Failed", error=str(exc), evidence=None
+                job_id,
+                status="error",
+                stage="Failed",
+                error=str(exc),
+                output_html=None,
+                evidence=None,
             )
         except Exception as exc:
             store.update(
@@ -164,6 +176,7 @@ def create_app(service_factory=None, qa_factory=None) -> FastAPI:
                 status="error",
                 stage="Failed",
                 error=f"Unexpected error: {exc}",
+                output_html=None,
                 evidence=None,
             )
         finally:
@@ -268,57 +281,66 @@ INDEX_HTML = """<!doctype html>
     #status { min-height: 24px; margin-top: 18px; font-weight: 600; color: #1d4ed8; }
     #error { margin-top: 12px; padding: 12px; border-radius: 8px; background: #fef2f2; color: #b91c1c; display: none; white-space: pre-wrap; }
     #result-card { margin-top: 24px; background: #fff; border: 1px solid #e2e8f0; border-radius: 14px; padding: 20px; display: none; }
-    pre { margin: 0; white-space: pre-wrap; word-break: break-word; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.9rem; }
+    pre { margin: 0; white-space: pre-wrap; word-break: break-word; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.9rem; background: #f8fafc; padding: 12px; border-radius: 8px; overflow-x: auto; }
+    .markdown-body { line-height: 1.6; }
+    .markdown-body h1, .markdown-body h2, .markdown-body h3, .markdown-body h4 { margin: 18px 0 8px; line-height: 1.3; }
+    .markdown-body h2:first-child, .markdown-body h1:first-child { margin-top: 0; }
+    .markdown-body p { margin: 0 0 12px; }
+    .markdown-body ul, .markdown-body ol { margin: 0 0 12px; padding-left: 22px; }
+    .markdown-body li { margin: 4px 0; }
+    .markdown-body code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.9em; background: #f1f5f9; padding: 2px 5px; border-radius: 4px; }
+    .markdown-body pre code { background: transparent; padding: 0; }
     .actions { margin-top: 14px; display: flex; gap: 10px; }
     .hint { color: #64748b; font-size: 0.85rem; }
-    @media (max-width: 620px) { .row { grid-template-columns: 1fr; } }
+    @media (max-width: 620px) { .row { grid-template-columns: 1fr; } #qa-form { flex-direction: column; } }
   </style>
 </head>
 <body>
   <main>
     <h1>Video Summarizer</h1>
-    <p class="sub">Paste a YouTube, Twitter/X or any yt-dlp URL, or upload an MP4. Long videos are summarized in chunks.</p>
+    <p class="sub">Paste a video link or upload a video file to get a clear summary with timestamps.</p>
     <form id="form">
       <div>
-        <label for="source">Video URL</label>
-        <input id="source" type="text" placeholder="https://youtu.be/... or https://x.com/.../status/..." />
+        <label for="source">Video link</label>
+        <input id="source" type="text" placeholder="https://youtu.be/... or any supported video link" />
       </div>
       <div>
         <label for="file">Or upload a video file</label>
         <input id="file" type="file" accept="video/*,.mkv,.webm,.mov" />
-        <p class="hint">The local path is used when no URL is provided.</p>
+        <p class="hint">Used when no video link is entered.</p>
       </div>
       <div class="row">
         <div>
-          <label for="mode">Mode</label>
+          <label for="mode">Summary style</label>
           <select id="mode">
-            <option value="transcript">transcript (audio + text LLM)</option>
-            <option value="multimodal">multimodal (Gemini video)</option>
+            <option value="transcript">Audio only (faster, lower cost)</option>
+            <option value="multimodal">Video + audio (sees visuals, higher cost)</option>
           </select>
         </div>
         <div>
-          <label for="format">Format</label>
+          <label for="format">Output format</label>
           <select id="format">
-            <option value="markdown">Markdown</option>
-            <option value="json">JSON</option>
+            <option value="markdown">Readable report (Markdown)</option>
+            <option value="json">Structured data (JSON)</option>
           </select>
         </div>
       </div>
       <button id="submit" type="submit">Summarize</button>
     </form>
-    <div id="status"></div>
-    <div id="error"></div>
+    <div id="status" aria-live="polite"></div>
+    <div id="error" role="alert"></div>
     <section id="result-card">
-      <h2>Result</h2>
-      <pre id="result"></pre>
+      <h2>Summary</h2>
+      <div id="result-rendered" class="markdown-body" style="display:none;"></div>
+      <pre id="result" style="display:none;"></pre>
       <div class="actions"><button id="download" type="button">Download</button></div>
       <div id="qa-section" style="margin-top:20px; padding-top:16px; border-top:1px solid #e2e8f0;">
-        <h3 style="margin:0 0 10px;">Ask about this video</h3>
+        <label for="qa-question" style="display:block; margin-bottom:8px;">Ask about this video</label>
         <form id="qa-form" style="padding:0; border:0; display:flex; gap:8px;">
           <input id="qa-question" type="text" placeholder="Ask a specific question about the video..." />
           <button id="qa-submit" type="submit">Ask</button>
         </form>
-        <div id="qa-error" class="hint" style="color:#b91c1c; margin-top:8px;"></div>
+        <div id="qa-error" class="hint" role="alert" style="color:#b91c1c; margin-top:8px;"></div>
         <ul id="qa-answers" style="list-style:none; padding:0; margin:14px 0 0; display:grid; gap:10px;"></ul>
       </div>
     </section>
@@ -328,6 +350,7 @@ INDEX_HTML = """<!doctype html>
     const statusEl = document.getElementById('status');
     const errorEl = document.getElementById('error');
     const resultCard = document.getElementById('result-card');
+    const resultRenderedEl = document.getElementById('result-rendered');
     const resultEl = document.getElementById('result');
     const submit = document.getElementById('submit');
     let currentOutput = '';
@@ -396,7 +419,15 @@ INDEX_HTML = """<!doctype html>
         if (job.status === 'done') {
           currentJobId = job.job_id;
           currentOutput = job.output || '';
-          resultEl.textContent = currentOutput;
+          if (job.output_html) {
+            resultRenderedEl.innerHTML = job.output_html;
+            resultRenderedEl.style.display = 'block';
+            resultEl.style.display = 'none';
+          } else {
+            resultEl.textContent = currentOutput;
+            resultEl.style.display = 'block';
+            resultRenderedEl.style.display = 'none';
+          }
           qaAnswers.innerHTML = '';
           qaError.textContent = '';
           resultCard.style.display = 'block';

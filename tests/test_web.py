@@ -306,3 +306,64 @@ def test_index_includes_minimal_question_ui():
     assert "/ask" in html
     assert "qa-question" in html
     assert "qa-answers" in html
+
+
+def test_markdown_job_includes_raw_output_and_rendered_html():
+    raw_md = "## Executive Summary\n\nA clear summary.\n\n## Key Conclusions\n\n1. One\n2. Two\n3. Three\n"
+    client = TestClient(create_app(service_factory=service_factory(output=raw_md)))
+    job_id = client.post(
+        "/api/jobs",
+        json={"source": "video.mp4", "mode": "transcript", "output_format": "markdown"},
+    ).json()["job_id"]
+
+    data = wait_for_job(client, job_id)
+    assert data["status"] == "done"
+    assert data["output"] == raw_md
+    assert data["output_html"] is not None
+    assert "<h2>Executive Summary</h2>" in data["output_html"]
+    assert "<ol>" in data["output_html"]
+
+
+def test_json_job_sets_output_html_to_none():
+    raw_json = '{"executive_summary": "Hi", "timestamps": [], "conclusions": ["A", "B", "C"]}'
+    client = TestClient(create_app(service_factory=service_factory(output=raw_json)))
+    job_id = client.post(
+        "/api/jobs",
+        json={"source": "video.mp4", "mode": "transcript", "output_format": "json"},
+    ).json()["job_id"]
+
+    data = wait_for_job(client, job_id)
+    assert data["status"] == "done"
+    assert data["output"] == raw_json
+    assert data["output_html"] is None
+
+
+def test_index_preserves_ids_accessibility_and_no_external_scripts():
+    client = TestClient(create_app())
+    html = client.get("/").text
+
+    for element_id in (
+        'id="form"',
+        'id="source"',
+        'id="file"',
+        'id="mode"',
+        'id="format"',
+        'id="submit"',
+        'id="status"',
+        'id="error"',
+        'id="result-card"',
+        'id="result"',
+        'id="download"',
+        'id="qa-form"',
+        'id="qa-question"',
+        'id="qa-submit"',
+        'id="qa-answers"',
+    ):
+        assert element_id in html
+
+    assert 'aria-live="polite"' in html
+    assert 'role="alert"' in html
+    assert 'for="qa-question"' in html
+    assert "<script src=" not in html.lower()
+    assert "http://" not in html.lower().split("<script>")[0]
+    assert "cdn" not in html.lower()
