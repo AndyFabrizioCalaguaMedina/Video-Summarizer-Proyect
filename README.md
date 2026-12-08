@@ -76,7 +76,9 @@ copy .env.example .env
 .venv\Scripts\python.exe -m src.cli.main video.mp4 --output summary.md
 ```
 
-Options: `--mode transcript|multimodal`, `--format markdown|json`, `--output PATH`, `--model`, `--text-llm gemini|deepseek`, `--whisper-model`.
+Options: `--mode transcript|multimodal`, `--format markdown|json`, `--output PATH`, `--model`, `--text-llm gemini|deepseek`, `--whisper-model`, `--whisper-language CODE`.
+
+Transcription language: leave `WHISPER_LANGUAGE` empty or `auto` for automatic detection (the progress stage reports the detected language and confidence, e.g. `Transcribing (language: es, 66%)`). If a video whose audio is in one language is misdetected and summarized as if it were another (producing garbled text), set `WHISPER_LANGUAGE` (for example `en` or `es`) or pass `--whisper-language CODE`.
 
 Long-video tuning lives in `.env`: `TRANSCRIPT_CHUNK_CHARS` (default `12000`) and `MULTIMODAL_SEGMENT_SECONDS` (default `1800`).
 

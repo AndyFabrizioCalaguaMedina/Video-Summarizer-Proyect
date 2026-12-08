@@ -182,7 +182,19 @@ class TranscriptProvider(SummarizerProvider):
         model = WhisperModel(
             self._config.whisper_model, device="auto", compute_type="int8"
         )
-        segments, _info = model.transcribe(path, vad_filter=True)
+        transcribe_kwargs = {"vad_filter": True}
+        if self._config.whisper_language:
+            transcribe_kwargs["language"] = self._config.whisper_language
+        segments, info = model.transcribe(path, **transcribe_kwargs)
+        if not self._config.whisper_language and info is not None:
+            detected = getattr(info, "language", None)
+            probability = getattr(info, "language_probability", None)
+            if detected:
+                if isinstance(probability, (int, float)):
+                    pct = int(round(probability * 100))
+                    self._report(f"Transcribing (language: {detected}, {pct}%)")
+                else:
+                    self._report(f"Transcribing (language: {detected})")
         return [{"start": segment.start, "text": segment.text} for segment in segments]
 
     def _default_llm(self, prompt: str) -> str:

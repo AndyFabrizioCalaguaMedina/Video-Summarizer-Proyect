@@ -79,7 +79,7 @@ def test_question_answerer_returns_not_found_without_calling_llm_when_no_overlap
 
     def fake_llm(prompt: str) -> str:
         called.append(prompt)
-        return "{}"
+        return json.dumps({"keywords": []})
 
     qa = QuestionAnswerer(ProviderConfig(gemini_api_key="key"), llm=fake_llm)
     result = qa.answer("What is the Mars rover battery voltage?", evidence)
@@ -88,7 +88,9 @@ def test_question_answerer_returns_not_found_without_calling_llm_when_no_overlap
     assert result.citations == ()
     assert result.grounding == "transcript"
     assert "not" in result.answer.lower()
-    assert called == []
+    # Exactly one expansion call, and the answer LLM is never called.
+    assert len(called) == 1
+    assert "keywords" in called[0].lower()
 
 
 def test_question_answerer_respects_model_not_found_and_summary_grounding():
@@ -149,3 +151,86 @@ def test_retrieve_excerpts_ignores_ubiquitous_tokens_present_in_all_chunks():
     hits = retrieve_excerpts("Que bloque cocina pasta italiana?", chunks)
 
     assert hits == []
+
+
+def test_cross_language_expansion_finds_english_excerpt_for_spanish_question():
+    evidence = JobEvidence(
+        grounding="transcript",
+        chunks=(
+            EvidenceChunk("00:00", "Welcome to the quarterly business update."),
+            EvidenceChunk(
+                "00:08",
+                "The marketing budget for next year is one hundred thousand dollars.",
+            ),
+            EvidenceChunk("00:15", "The product launch date is March fifteenth."),
+        ),
+    )
+    prompts = []
+
+    def fake_llm(prompt: str) -> str:
+        prompts.append(prompt)
+        if len(prompts) == 1:
+            return json.dumps({"keywords": ["marketing", "budget", "dollars"]})
+        return json.dumps(
+            {
+                "answer": "El presupuesto de marketing para el proximo ano es de 100,000 dolares.",
+                "citations": [
+                    {
+                        "time": "00:08",
+                        "quote": "The marketing budget for next year is one hundred thousand dollars.",
+                    }
+                ],
+                "found": True,
+            }
+        )
+
+    qa = QuestionAnswerer(ProviderConfig(gemini_api_key="key"), llm=fake_llm)
+    result = qa.answer("Cual es el presupuesto anual?", evidence)
+
+    assert len(prompts) == 2
+    assert result.found is True
+    assert result.grounding == "transcript"
+    assert result.citations[0].time == "00:08"
+    assert "100,000" in result.answer
+
+
+def test_cross_language_expansion_caps_sample_at_2000_chars():
+    long_chunks = tuple(
+        EvidenceChunk(f"00:{i:02d}", f"Segment {i} " + ("word " * 100))
+        for i in range(10)
+    )
+    evidence = JobEvidence(grounding="transcript", chunks=long_chunks)
+    prompts = []
+
+    def fake_llm(prompt: str) -> str:
+        prompts.append(prompt)
+        return json.dumps({"keywords": []})
+
+    qa = QuestionAnswerer(ProviderConfig(gemini_api_key="key"), llm=fake_llm)
+    result = qa.answer("Pregunta totalmente distinta en espanol", evidence)
+
+    assert result.found is False
+    assert len(prompts) == 1
+    # Prompt includes instructions + <= 2000 chars of sample + question
+    sample_section = prompts[0].split("Transcript sample:\n", 1)[1].split("\n\nQuestion:\n", 1)[0]
+    assert len(sample_section) <= 2000
+
+
+@pytest.mark.parametrize(
+    "bad_behavior",
+    [
+        lambda _p: "not valid json",
+        lambda _p: json.dumps({"keywords": []}),
+        lambda _p: (_ for _ in ()).throw(ProviderError("rate limit")),
+        lambda _p: (_ for _ in ()).throw(RuntimeError("network error")),
+    ],
+)
+def test_cross_language_expansion_failures_return_not_found(bad_behavior):
+    evidence = sample_transcript_evidence()
+    qa = QuestionAnswerer(ProviderConfig(gemini_api_key="key"), llm=bad_behavior)
+
+    result = qa.answer("Cual es la receta del pan de masa madre?", evidence)
+
+    assert result.found is False
+    assert result.citations == ()
+    assert result.grounding == "transcript"

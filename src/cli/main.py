@@ -43,6 +43,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--whisper-model", help="Override WHISPER_MODEL for transcript mode"
     )
+    parser.add_argument(
+        "--whisper-language",
+        metavar="CODE",
+        help="Override WHISPER_LANGUAGE (e.g. en, es, or auto) for transcript mode",
+    )
     return parser
 
 
@@ -60,6 +65,7 @@ def build_service(args: argparse.Namespace) -> VideoSummarizerService:
         gemini_model=args.model,
         text_llm=args.text_llm,
         whisper_model=args.whisper_model,
+        whisper_language=args.whisper_language,
     )
     ingestor = create_ingestor(args.source, ffprobe_path=config.ffprobe_path)
     provider_factory = lambda: ProviderFactory.create(args.mode, config)

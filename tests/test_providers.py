@@ -277,6 +277,85 @@ def test_multimodal_provider_records_summary_evidence(tmp_path):
     assert any("Short summary." in chunk.text for chunk in provider.last_evidence.chunks)
 
 
+def test_config_whisper_language_env_handling():
+    assert ProviderConfig.from_env({}).whisper_language is None
+    assert ProviderConfig.from_env({"WHISPER_LANGUAGE": ""}).whisper_language is None
+    assert ProviderConfig.from_env({"WHISPER_LANGUAGE": "auto"}).whisper_language is None
+    assert ProviderConfig.from_env({"WHISPER_LANGUAGE": "  AUTO "}).whisper_language is None
+    assert ProviderConfig.from_env({"WHISPER_LANGUAGE": "EN"}).whisper_language == "en"
+    assert (
+        ProviderConfig.from_env({"WHISPER_LANGUAGE": "en"})
+        .with_overrides(whisper_language="auto")
+        .whisper_language
+        is None
+    )
+
+
+def test_default_transcriber_passes_explicit_whisper_language(monkeypatch):
+    import sys
+    import types
+
+    calls = {}
+
+    class FakeWhisperModel:
+        def __init__(self, model_name, device=None, compute_type=None):
+            calls["init"] = model_name
+
+        def transcribe(self, path, **kwargs):
+            calls["kwargs"] = kwargs
+            seg = types.SimpleNamespace(start=0.0, text="hello")
+            info = types.SimpleNamespace(language="en", language_probability=0.99)
+            return [seg], info
+
+    monkeypatch.setitem(
+        sys.modules,
+        "faster_whisper",
+        types.SimpleNamespace(WhisperModel=FakeWhisperModel),
+    )
+    stages = []
+    provider = TranscriptProvider(
+        ProviderConfig(gemini_api_key="key", whisper_language="en"),
+        progress=stages.append,
+    )
+    segments = provider._default_transcriber("clip.mp4")
+
+    assert calls["kwargs"]["language"] == "en"
+    assert segments == [{"start": 0.0, "text": "hello"}]
+    assert not any("language:" in stage for stage in stages)
+
+
+def test_default_transcriber_reports_detected_language_when_auto(monkeypatch):
+    import sys
+    import types
+
+    calls = {}
+
+    class FakeWhisperModel:
+        def __init__(self, model_name, device=None, compute_type=None):
+            pass
+
+        def transcribe(self, path, **kwargs):
+            calls["kwargs"] = kwargs
+            seg = types.SimpleNamespace(start=0.0, text="hola")
+            info = types.SimpleNamespace(language="es", language_probability=0.655)
+            return [seg], info
+
+    monkeypatch.setitem(
+        sys.modules,
+        "faster_whisper",
+        types.SimpleNamespace(WhisperModel=FakeWhisperModel),
+    )
+    stages = []
+    provider = TranscriptProvider(
+        ProviderConfig(gemini_api_key="key", whisper_language=None),
+        progress=stages.append,
+    )
+    provider._default_transcriber("clip.mp4")
+
+    assert "language" not in calls["kwargs"]
+    assert "Transcribing (language: es, 66%)" in stages
+
+
 def test_transcript_provider_chunks_long_transcript(tmp_path):
     segments = [
         {"start": 0, "text": "a" * 80},

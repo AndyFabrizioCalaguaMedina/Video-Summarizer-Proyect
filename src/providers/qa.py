@@ -139,6 +139,18 @@ Rules:
 - Timestamps must use MM:SS from the provided excerpts.
 - Return raw JSON only, no markdown fences, no extra keys."""
 
+EXPANSION_INSTRUCTIONS = """Given a user's question and a short sample of a video transcript, produce search keywords in the SAME language as the transcript sample (including direct translations and synonyms of the question's key concepts) so lexical search can find relevant excerpts.
+Return only a JSON object with this exact shape:
+{
+  "keywords": ["keyword1", "keyword2"]
+}
+Rules:
+- Only include concrete search terms related to the user's question, translated into the transcript's language.
+- If the question is clearly unrelated to the transcript sample or has no meaningful search terms, return {"keywords": []}.
+- Return raw JSON only, no markdown fences, no extra keys."""
+
+_MAX_EXPANSION_SAMPLE_CHARS = 2000
+
 
 @dataclass(frozen=True)
 class EvidenceChunk:
@@ -275,6 +287,15 @@ class QuestionAnswerer:
             raise ValueError("Question must not be empty.")
 
         excerpts = retrieve_excerpts(clean_question, evidence.chunks, top_k=self._top_k)
+        llm = self._llm or self._default_llm
+
+        if not excerpts and evidence.chunks:
+            keywords = self._expand_keywords(llm, clean_question, evidence.chunks)
+            if keywords:
+                excerpts = retrieve_excerpts(
+                    " ".join(keywords), evidence.chunks, top_k=self._top_k
+                )
+
         if not excerpts:
             return AnswerResult(
                 answer="The video evidence does not contain information to answer this question.",
@@ -284,7 +305,6 @@ class QuestionAnswerer:
             )
 
         prompt = self._build_prompt(clean_question, excerpts)
-        llm = self._llm or self._default_llm
         try:
             raw = llm(prompt)
         except ProviderError:
@@ -293,6 +313,61 @@ class QuestionAnswerer:
             raise ProviderError(f"Q&A LLM request failed: {exc}") from exc
 
         return parse_answer_payload(raw, grounding=evidence.grounding)
+
+    def _expand_keywords(
+        self, llm, question: str, chunks: Sequence[EvidenceChunk]
+    ) -> list[str]:
+        sample = self._build_sample(chunks, max_chars=_MAX_EXPANSION_SAMPLE_CHARS)
+        if not sample:
+            return []
+        prompt = (
+            f"{EXPANSION_INSTRUCTIONS}\n\n"
+            f"Transcript sample:\n{sample}\n\n"
+            f"Question:\n{question}\n"
+        )
+        try:
+            raw = llm(prompt)
+        except Exception:
+            return []
+        return self._parse_keywords(raw)
+
+    @staticmethod
+    def _build_sample(
+        chunks: Sequence[EvidenceChunk], max_chars: int = _MAX_EXPANSION_SAMPLE_CHARS
+    ) -> str:
+        parts: list[str] = []
+        total = 0
+        for chunk in chunks:
+            line = f"[{chunk.time}] {chunk.text}".strip()
+            if not line:
+                continue
+            sep = 1 if parts else 0
+            remaining = max_chars - total - sep
+            if remaining <= 0:
+                break
+            if len(line) > remaining:
+                parts.append(line[:remaining])
+                break
+            parts.append(line)
+            total += sep + len(line)
+        return "\n".join(parts)
+
+    @staticmethod
+    def _parse_keywords(raw: str) -> list[str]:
+        try:
+            data = json.loads(raw)
+        except (TypeError, json.JSONDecodeError):
+            return []
+        if not isinstance(data, dict):
+            return []
+        raw_keywords = data.get("keywords")
+        if not isinstance(raw_keywords, list):
+            return []
+        return [
+            str(item).strip()
+            for item in raw_keywords
+            if isinstance(item, str) and item.strip()
+        ]
 
     @staticmethod
     def _build_prompt(question: str, excerpts: Sequence[EvidenceChunk]) -> str:

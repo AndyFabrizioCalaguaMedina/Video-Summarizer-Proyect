@@ -124,3 +124,10 @@ def test_main_validates_missing_path_before_provider_credentials(monkeypatch, ca
 def test_parser_rejects_unknown_mode():
     with pytest.raises(SystemExit):
         cli_main.build_parser().parse_args(["video.mp4", "--mode", "audio"])
+
+
+def test_parser_accepts_whisper_language():
+    args = cli_main.build_parser().parse_args(
+        ["video.mp4", "--whisper-language", "en"]
+    )
+    assert args.whisper_language == "en"

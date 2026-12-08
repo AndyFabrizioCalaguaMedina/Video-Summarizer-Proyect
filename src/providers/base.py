@@ -67,6 +67,15 @@ def _int_env(values, name: str, default: int) -> int:
     return value if value > 0 else default
 
 
+def _normalize_whisper_language(value: str | None) -> str | None:
+    if value is None:
+        return None
+    cleaned = str(value).strip().lower()
+    if not cleaned or cleaned == "auto":
+        return None
+    return cleaned
+
+
 @dataclass(frozen=True)
 class TimestampEntry:
     time: str
@@ -95,6 +104,7 @@ class ProviderConfig:
     text_llm: str = "gemini"
     gemini_model: str = "gemini-3.5-flash-lite"
     whisper_model: str = "base"
+    whisper_language: str | None = None
     ffprobe_path: str = "ffprobe"
     transcript_chunk_chars: int = 12000
     multimodal_segment_seconds: int = 1800
@@ -110,6 +120,7 @@ class ProviderConfig:
             text_llm=(values.get("TEXT_LLM_PROVIDER") or "gemini").strip().lower(),
             gemini_model=(values.get("GEMINI_MODEL") or "gemini-3.5-flash-lite").strip(),
             whisper_model=(values.get("WHISPER_MODEL") or "base").strip(),
+            whisper_language=_normalize_whisper_language(values.get("WHISPER_LANGUAGE")),
             ffprobe_path=(values.get("FFPROBE_PATH") or "ffprobe").strip(),
             transcript_chunk_chars=_int_env(values, "TRANSCRIPT_CHUNK_CHARS", 12000),
             multimodal_segment_seconds=_int_env(
@@ -119,6 +130,10 @@ class ProviderConfig:
 
     def with_overrides(self, **overrides) -> "ProviderConfig":
         clean = {key: value for key, value in overrides.items() if value is not None}
+        if "whisper_language" in clean:
+            clean["whisper_language"] = _normalize_whisper_language(
+                clean["whisper_language"]
+            )
         return replace(self, **clean)
 
 
