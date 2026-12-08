@@ -15,6 +15,7 @@ from .base import (
     parse_summary_payload,
     shift_time,
 )
+from .qa import EvidenceChunk, JobEvidence
 from .segmentation import split_video
 
 PROMPT = """Analyze the attached video and return only a JSON object with this exact shape:
@@ -98,6 +99,7 @@ class MultimodalProvider(SummarizerProvider):
         self.progress = progress
 
     def summarize(self, asset: MediaAsset) -> SummaryResult:
+        self.last_evidence = None
         client = self._client or self._build_client()
         duration = asset.duration_sec or 0.0
         if duration > self._config.multimodal_segment_seconds:
@@ -116,7 +118,9 @@ class MultimodalProvider(SummarizerProvider):
                     "response_schema": RESPONSE_SCHEMA,
                 },
             )
-            return parse_summary_payload(response.text or "")
+            result = parse_summary_payload(response.text or "")
+            self.last_evidence = self._build_summary_evidence(result)
+            return result
         except ProviderError:
             raise
         except Exception as exc:
@@ -153,9 +157,47 @@ class MultimodalProvider(SummarizerProvider):
                 )
 
             self._report("Combining partial summaries")
-            return self._reduce(client, partials)
+            result = self._reduce(client, partials)
+            self.last_evidence = self._build_summary_evidence(result, partials)
+            return result
         finally:
             shutil.rmtree(workdir, ignore_errors=True)
+
+    @staticmethod
+    def _build_summary_evidence(
+        result: SummaryResult, partials: list[dict] | None = None
+    ) -> JobEvidence:
+        chunks: list[EvidenceChunk] = []
+        for partial in partials or []:
+            partial_timestamps = partial.get("timestamps") or []
+            base_time = (
+                partial_timestamps[0]["time"]
+                if partial_timestamps and isinstance(partial_timestamps[0], dict)
+                else "00:00"
+            )
+            summary_text = partial.get("chunk_summary", "").strip()
+            if summary_text:
+                chunks.append(EvidenceChunk(time=base_time, text=summary_text))
+            for point in partial.get("key_points") or []:
+                if point:
+                    chunks.append(EvidenceChunk(time=base_time, text=str(point).strip()))
+            for ts in partial_timestamps:
+                if isinstance(ts, dict) and ts.get("description"):
+                    chunks.append(
+                        EvidenceChunk(
+                            time=str(ts.get("time", base_time)),
+                            text=str(ts["description"]).strip(),
+                        )
+                    )
+
+        first_time = result.timestamps[0].time if result.timestamps else "00:00"
+        chunks.append(EvidenceChunk(time=first_time, text=result.executive_summary))
+        for entry in result.timestamps:
+            chunks.append(EvidenceChunk(time=entry.time, text=entry.description))
+        for conclusion in result.conclusions:
+            chunks.append(EvidenceChunk(time=first_time, text=conclusion))
+
+        return JobEvidence(grounding="summary", chunks=tuple(chunks))
 
     def _summarize_segment(self, client, path, offset_seconds, index):
         uploaded = None

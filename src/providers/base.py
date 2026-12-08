@@ -126,6 +126,7 @@ class SummarizerProvider(ABC):
     """Strategy contract for summarization backends."""
 
     progress = None
+    last_evidence = None
 
     def set_progress(self, callback) -> None:
         self.progress = callback

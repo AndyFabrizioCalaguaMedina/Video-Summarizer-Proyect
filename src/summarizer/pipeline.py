@@ -13,8 +13,10 @@ class VideoSummarizerService:
         self._ingestor = ingestor
         self._provider = provider
         self._formatter = formatter
+        self.last_evidence = None
 
     def run(self, source: str, mode: str = "transcript", progress=None) -> str:
+        self.last_evidence = None
         report = progress or (lambda _message: None)
         report("Ingesting source")
         asset = self._ingestor.ingest(source)
@@ -30,6 +32,7 @@ class VideoSummarizerService:
                     setter(progress)
             report("Summarizing")
             result = provider.summarize(asset)
+            self.last_evidence = getattr(provider, "last_evidence", None)
             report("Formatting output")
             return self._formatter.format(result)
         finally:

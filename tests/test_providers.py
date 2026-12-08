@@ -249,6 +249,34 @@ def test_multimodal_provider_failed_upload_state_raises_provider_error(tmp_path)
     assert client.files.deleted == ["files/failed"]
 
 
+def test_transcript_provider_records_transcript_evidence(tmp_path):
+    provider = TranscriptProvider(
+        ProviderConfig(gemini_api_key="key"),
+        transcriber=lambda path: [
+            {"start": 0.0, "text": "Intro to FastAPI"},
+            {"start": 75.0, "text": "Streaming uploads save memory"},
+        ],
+        llm=lambda prompt: valid_payload(),
+    )
+    provider.summarize(make_asset(tmp_path))
+
+    assert provider.last_evidence is not None
+    assert provider.last_evidence.grounding == "transcript"
+    assert len(provider.last_evidence.chunks) == 2
+    assert provider.last_evidence.chunks[1].time == "01:15"
+    assert "Streaming uploads" in provider.last_evidence.chunks[1].text
+
+
+def test_multimodal_provider_records_summary_evidence(tmp_path):
+    client = FakeClient(valid_payload())
+    provider = MultimodalProvider(ProviderConfig(gemini_api_key="key"), client=client)
+    provider.summarize(make_asset(tmp_path))
+
+    assert provider.last_evidence is not None
+    assert provider.last_evidence.grounding == "summary"
+    assert any("Short summary." in chunk.text for chunk in provider.last_evidence.chunks)
+
+
 def test_transcript_provider_chunks_long_transcript(tmp_path):
     segments = [
         {"start": 0, "text": "a" * 80},

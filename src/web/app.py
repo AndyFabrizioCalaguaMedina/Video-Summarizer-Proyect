@@ -17,6 +17,7 @@ from pydantic import BaseModel
 from src.ingestor.factory import create_ingestor
 from src.providers.base import ProviderConfig
 from src.providers.factory import ProviderFactory
+from src.providers.qa import JobEvidence, QuestionAnswerer
 from src.summarizer.errors import AppError
 from src.summarizer.formatters import JsonFormatter, MarkdownFormatter
 from src.summarizer.pipeline import VideoSummarizerService
@@ -28,6 +29,10 @@ class SummarizeRequest(BaseModel):
     output_format: str = "markdown"
 
 
+class AskRequest(BaseModel):
+    question: str
+
+
 @dataclass
 class Job:
     id: str
@@ -35,6 +40,7 @@ class Job:
     stage: str = "Queued"
     output: str | None = None
     error: str | None = None
+    evidence: JobEvidence | None = None
     created_at: float = field(default_factory=time.time)
 
 
@@ -107,8 +113,15 @@ def default_service_factory(source, mode, output_format, progress):
     return VideoSummarizerService(ingestor, provider_factory, formatter)
 
 
-def create_app(service_factory=None) -> FastAPI:
+def default_qa_factory() -> QuestionAnswerer:
+    _load_dotenv()
+    config = ProviderConfig.from_env()
+    return QuestionAnswerer(config)
+
+
+def create_app(service_factory=None, qa_factory=None) -> FastAPI:
     service_factory = service_factory or default_service_factory
+    qa_factory = qa_factory or default_qa_factory
     store = JobStore()
     executor = ThreadPoolExecutor(max_workers=2)
     upload_dirs: dict[str, Path] = {}
@@ -133,17 +146,25 @@ def create_app(service_factory=None) -> FastAPI:
         try:
             service = service_factory(source, mode, output_format, report)
             output = service.run(source, mode=mode, progress=report)
+            evidence = getattr(service, "last_evidence", None)
             store.update(
-                job_id, status="done", stage="Completed", output=output
+                job_id,
+                status="done",
+                stage="Completed",
+                output=output,
+                evidence=evidence,
             )
         except AppError as exc:
-            store.update(job_id, status="error", stage="Failed", error=str(exc))
+            store.update(
+                job_id, status="error", stage="Failed", error=str(exc), evidence=None
+            )
         except Exception as exc:
             store.update(
                 job_id,
                 status="error",
                 stage="Failed",
                 error=f"Unexpected error: {exc}",
+                evidence=None,
             )
         finally:
             uploaded_dir = upload_dirs.pop(source, None)
@@ -180,6 +201,37 @@ def create_app(service_factory=None) -> FastAPI:
         if job is None:
             raise HTTPException(404, "job not found")
         return store.as_dict(job)
+
+    @app.post("/api/jobs/{job_id}/ask")
+    def ask_job(job_id: str, request: AskRequest):
+        job = store.get(job_id)
+        if job is None:
+            raise HTTPException(404, "job not found")
+        if job.status != "done":
+            raise HTTPException(409, f"job is not completed (status: {job.status})")
+        question = (request.question or "").strip()
+        if not question:
+            raise HTTPException(400, "question must not be empty")
+        if job.evidence is None:
+            return {
+                "answer": "No evidence is available for this job.",
+                "citations": [],
+                "grounding": "summary",
+                "found": False,
+            }
+        try:
+            answerer = qa_factory()
+            result = answerer.answer(question, job.evidence)
+        except AppError as exc:
+            raise HTTPException(502, str(exc))
+        return {
+            "answer": result.answer,
+            "citations": [
+                {"time": c.time, "quote": c.quote} for c in result.citations
+            ],
+            "grounding": result.grounding,
+            "found": result.found,
+        }
 
     @app.post("/api/upload")
     async def upload(file: UploadFile = File(...)):
@@ -260,6 +312,15 @@ INDEX_HTML = """<!doctype html>
       <h2>Result</h2>
       <pre id="result"></pre>
       <div class="actions"><button id="download" type="button">Download</button></div>
+      <div id="qa-section" style="margin-top:20px; padding-top:16px; border-top:1px solid #e2e8f0;">
+        <h3 style="margin:0 0 10px;">Ask about this video</h3>
+        <form id="qa-form" style="padding:0; border:0; display:flex; gap:8px;">
+          <input id="qa-question" type="text" placeholder="Ask a specific question about the video..." />
+          <button id="qa-submit" type="submit">Ask</button>
+        </form>
+        <div id="qa-error" class="hint" style="color:#b91c1c; margin-top:8px;"></div>
+        <ul id="qa-answers" style="list-style:none; padding:0; margin:14px 0 0; display:grid; gap:10px;"></ul>
+      </div>
     </section>
   </main>
   <script>
@@ -271,6 +332,12 @@ INDEX_HTML = """<!doctype html>
     const submit = document.getElementById('submit');
     let currentOutput = '';
     let currentFormat = 'markdown';
+    let currentJobId = null;
+    const qaForm = document.getElementById('qa-form');
+    const qaQuestion = document.getElementById('qa-question');
+    const qaSubmit = document.getElementById('qa-submit');
+    const qaError = document.getElementById('qa-error');
+    const qaAnswers = document.getElementById('qa-answers');
 
     function setStatus(text) { statusEl.textContent = text; }
     function showError(text) {
@@ -327,8 +394,11 @@ INDEX_HTML = """<!doctype html>
         const job = await response.json();
         setStatus(job.stage + (job.status === 'running' ? '...' : ''));
         if (job.status === 'done') {
+          currentJobId = job.job_id;
           currentOutput = job.output || '';
           resultEl.textContent = currentOutput;
+          qaAnswers.innerHTML = '';
+          qaError.textContent = '';
           resultCard.style.display = 'block';
           setStatus('Completed');
           submit.disabled = false;
@@ -356,6 +426,34 @@ INDEX_HTML = """<!doctype html>
       link.download = 'summary.' + extension;
       link.click();
       URL.revokeObjectURL(link.href);
+    });
+
+    qaForm.addEventListener('submit', async (event) => {
+      event.preventDefault();
+      qaError.textContent = '';
+      const question = qaQuestion.value.trim();
+      if (!question || !currentJobId) return;
+      qaSubmit.disabled = true;
+      try {
+        const res = await fetch('/api/jobs/' + currentJobId + '/ask', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ question }),
+        });
+        if (!res.ok) throw new Error(await res.text());
+        const data = await res.json();
+        const li = document.createElement('li');
+        li.style.cssText = 'border:1px solid #e2e8f0; border-radius:8px; padding:10px 12px;';
+        const cites = (data.citations || []).map(c => `[${c.time}] ${c.quote}`).join(' | ');
+        li.textContent = `Q: ${question}\nA (${data.grounding}): ${data.answer}` + (cites ? `\nCitations: ${cites}` : '');
+        li.style.whiteSpace = 'pre-wrap';
+        qaAnswers.prepend(li);
+        qaQuestion.value = '';
+      } catch (err) {
+        qaError.textContent = err.message;
+      } finally {
+        qaSubmit.disabled = false;
+      }
     });
   </script>
 </body>

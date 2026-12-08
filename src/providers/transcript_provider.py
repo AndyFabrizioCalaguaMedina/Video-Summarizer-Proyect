@@ -9,9 +9,11 @@ from .base import (
     ProviderConfig,
     SummarizerProvider,
     SummaryResult,
+    format_mmss,
     parse_summary_payload,
 )
 from .chunking import chunk_segments
+from .qa import EvidenceChunk, JobEvidence
 
 SUMMARY_INSTRUCTIONS = """You summarize a video from its transcript.
 Return only a JSON object with this exact shape:
@@ -51,6 +53,7 @@ class TranscriptProvider(SummarizerProvider):
         self.progress = progress
 
     def summarize(self, asset: MediaAsset) -> SummaryResult:
+        self.last_evidence = None
         if not asset.has_audio:
             raise NoAudioStreamError(
                 f"No audio stream detected in {asset.path.name}; transcript mode requires audio."
@@ -73,12 +76,17 @@ class TranscriptProvider(SummarizerProvider):
         if not chunks:
             raise ProviderError("No speech was detected in the audio track.")
 
+        evidence_chunks = self._build_evidence_chunks(segments)
         llm = self._llm or self._default_llm
 
         if len(chunks) == 1:
             self._report("Summarizing transcript")
             payload = self._call_llm(llm, self._build_prompt(chunks[0]))
-            return parse_summary_payload(payload)
+            result = parse_summary_payload(payload)
+            self.last_evidence = JobEvidence(
+                grounding="transcript", chunks=evidence_chunks
+            )
+            return result
 
         partials = []
         for index, chunk in enumerate(chunks, start=1):
@@ -90,7 +98,20 @@ class TranscriptProvider(SummarizerProvider):
 
         self._report("Combining partial summaries")
         raw = self._call_llm(llm, self._build_reduce_prompt(partials))
-        return parse_summary_payload(raw)
+        result = parse_summary_payload(raw)
+        self.last_evidence = JobEvidence(
+            grounding="transcript", chunks=evidence_chunks
+        )
+        return result
+
+    def _build_evidence_chunks(self, segments) -> tuple[EvidenceChunk, ...]:
+        items: list[EvidenceChunk] = []
+        for segment in segments:
+            start = self._segment_value(segment, "start", 0.0) or 0.0
+            text = str(self._segment_value(segment, "text", "")).strip()
+            if text:
+                items.append(EvidenceChunk(time=format_mmss(start), text=text))
+        return tuple(items)
 
     @staticmethod
     def _call_llm(llm, prompt: str) -> str:

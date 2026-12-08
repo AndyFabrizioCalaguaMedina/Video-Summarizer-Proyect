@@ -1,0 +1,277 @@
+"""Grounded question answering over timestamped video evidence."""
+
+import json
+import re
+from dataclasses import dataclass
+from typing import Literal, Sequence
+
+from src.summarizer.errors import ProviderError
+
+from .base import ProviderConfig, normalize_time
+
+GroundingKind = Literal["transcript", "summary"]
+
+_TOKEN_RE = re.compile(r"[a-zA-Z0-9\u00C0-\u024F]{2,}")
+_STOPWORDS = frozenset(
+    {
+        "the",
+        "and",
+        "for",
+        "that",
+        "this",
+        "with",
+        "from",
+        "are",
+        "was",
+        "were",
+        "have",
+        "has",
+        "had",
+        "how",
+        "what",
+        "when",
+        "where",
+        "which",
+        "who",
+        "why",
+        "does",
+        "did",
+        "can",
+        "could",
+        "about",
+        "into",
+        "onto",
+        "your",
+        "their",
+        "there",
+        "que",
+        "los",
+        "las",
+        "del",
+        "por",
+        "para",
+        "con",
+        "una",
+        "uno",
+        "como",
+        "cual",
+        "cuando",
+        "donde",
+        "sobre",
+        "este",
+        "esta",
+        "son",
+        "fue",
+    }
+)
+
+QA_INSTRUCTIONS = """You answer a user's question about a video using ONLY the provided timestamped excerpts.
+Return only a JSON object with this exact shape:
+{
+  "answer": "concise grounded answer",
+  "citations": [{"time": "MM:SS", "quote": "short verbatim quote from excerpts"}],
+  "found": true
+}
+Rules:
+- Answer ONLY from the provided excerpts. Never invent or infer facts not explicitly present.
+- If the excerpts do not contain enough information to answer the question, set "found": false, "citations": [], and clearly state in "answer" that the video evidence does not contain that information.
+- Timestamps must use MM:SS from the provided excerpts.
+- Return raw JSON only, no markdown fences, no extra keys."""
+
+
+@dataclass(frozen=True)
+class EvidenceChunk:
+    time: str
+    text: str
+
+
+@dataclass(frozen=True)
+class JobEvidence:
+    grounding: GroundingKind
+    chunks: tuple[EvidenceChunk, ...]
+
+
+@dataclass(frozen=True)
+class Citation:
+    time: str
+    quote: str
+
+
+@dataclass(frozen=True)
+class AnswerResult:
+    answer: str
+    citations: tuple[Citation, ...]
+    grounding: GroundingKind
+    found: bool
+
+
+def _tokenize(text: str) -> set[str]:
+    raw_tokens = {match.group(0).lower() for match in _TOKEN_RE.finditer(text or "")}
+    filtered = {tok for tok in raw_tokens if tok not in _STOPWORDS}
+    return filtered or raw_tokens
+
+
+def retrieve_excerpts(
+    question: str,
+    chunks: Sequence[EvidenceChunk],
+    top_k: int = 5,
+) -> list[EvidenceChunk]:
+    """Select up to top_k timestamped chunks ranked by keyword overlap."""
+    query_tokens = _tokenize(question)
+    if not query_tokens or not chunks or top_k <= 0:
+        return []
+
+    scored: list[tuple[int, float, int, EvidenceChunk]] = []
+    for index, chunk in enumerate(chunks):
+        chunk_tokens = _tokenize(chunk.text)
+        overlap = len(query_tokens & chunk_tokens)
+        if overlap <= 0:
+            continue
+        ratio = overlap / len(query_tokens)
+        scored.append((overlap, ratio, -index, chunk))
+
+    scored.sort(key=lambda item: (item[0], item[1], item[2]), reverse=True)
+    return [item[3] for item in scored[:top_k]]
+
+
+def parse_answer_payload(text: str, grounding: GroundingKind) -> AnswerResult:
+    """Parse and validate the JSON returned by the Q&A model."""
+    try:
+        data = json.loads(text)
+    except (TypeError, json.JSONDecodeError) as exc:
+        raise ProviderError(f"Q&A provider returned invalid JSON: {exc}") from exc
+
+    if not isinstance(data, dict):
+        raise ProviderError("Q&A provider JSON must be an object")
+
+    found_raw = data.get("found")
+    if not isinstance(found_raw, bool):
+        raise ProviderError("Q&A provider response must include boolean 'found'")
+
+    answer_raw = data.get("answer")
+    if not isinstance(answer_raw, str) or not answer_raw.strip():
+        if found_raw:
+            raise ProviderError("Q&A provider response is missing 'answer'")
+        answer_text = "The video evidence does not contain information to answer this question."
+    else:
+        answer_text = answer_raw.strip()
+
+    if not found_raw:
+        return AnswerResult(
+            answer=answer_text,
+            citations=(),
+            grounding=grounding,
+            found=False,
+        )
+
+    raw_citations = data.get("citations") or []
+    if not isinstance(raw_citations, list):
+        raise ProviderError("Q&A provider response 'citations' must be a list")
+
+    citations: list[Citation] = []
+    for item in raw_citations:
+        if not isinstance(item, dict) or "time" not in item or "quote" not in item:
+            raise ProviderError("Each citation requires 'time' and 'quote'")
+        quote = str(item["quote"]).strip()
+        if quote:
+            citations.append(
+                Citation(time=normalize_time(item["time"]), quote=quote)
+            )
+
+    return AnswerResult(
+        answer=answer_text,
+        citations=tuple(citations),
+        grounding=grounding,
+        found=True,
+    )
+
+
+class QuestionAnswerer:
+    """Answer questions grounded strictly in a job's timestamped evidence."""
+
+    def __init__(self, config: ProviderConfig, llm=None, top_k: int = 5):
+        self._config = config
+        self._llm = llm
+        self._top_k = top_k
+
+    def answer(self, question: str, evidence: JobEvidence) -> AnswerResult:
+        clean_question = (question or "").strip()
+        if not clean_question:
+            raise ValueError("Question must not be empty.")
+
+        excerpts = retrieve_excerpts(clean_question, evidence.chunks, top_k=self._top_k)
+        if not excerpts:
+            return AnswerResult(
+                answer="The video evidence does not contain information to answer this question.",
+                citations=(),
+                grounding=evidence.grounding,
+                found=False,
+            )
+
+        prompt = self._build_prompt(clean_question, excerpts)
+        llm = self._llm or self._default_llm
+        try:
+            raw = llm(prompt)
+        except ProviderError:
+            raise
+        except Exception as exc:
+            raise ProviderError(f"Q&A LLM request failed: {exc}") from exc
+
+        return parse_answer_payload(raw, grounding=evidence.grounding)
+
+    @staticmethod
+    def _build_prompt(question: str, excerpts: Sequence[EvidenceChunk]) -> str:
+        rendered = "\n".join(f"[{chunk.time}] {chunk.text}" for chunk in excerpts)
+        return f"{QA_INSTRUCTIONS}\n\nExcerpts:\n{rendered}\n\nQuestion:\n{question}\n"
+
+    def _default_llm(self, prompt: str) -> str:
+        if self._config.text_llm == "deepseek":
+            if not self._config.deepseek_api_key:
+                raise ProviderError(
+                    "DEEPSEEK_API_KEY is not set. Add it to .env to use DeepSeek."
+                )
+            return self._call_deepseek(prompt)
+        if not self._config.gemini_api_key:
+            raise ProviderError(
+                "GEMINI_API_KEY or GOOGLE_API_KEY is not set. Add one to .env."
+            )
+        return self._call_gemini(prompt)
+
+    def _call_gemini(self, prompt: str) -> str:
+        try:
+            from google import genai
+        except ImportError as exc:
+            raise ProviderError(
+                "google-genai is not installed. Run: pip install -r requirements.txt"
+            ) from exc
+
+        client = genai.Client(api_key=self._config.gemini_api_key)
+        response = client.models.generate_content(
+            model=self._config.gemini_model,
+            contents=prompt,
+            config={"response_mime_type": "application/json"},
+        )
+        return response.text or ""
+
+    def _call_deepseek(self, prompt: str) -> str:
+        try:
+            from openai import OpenAI
+        except ImportError as exc:
+            raise ProviderError(
+                "openai is not installed. Run: pip install -r requirements.txt"
+            ) from exc
+
+        client = OpenAI(
+            api_key=self._config.deepseek_api_key,
+            base_url="https://api.deepseek.com",
+        )
+        response = client.chat.completions.create(
+            model="deepseek-chat",
+            messages=[
+                {"role": "system", "content": "You return only valid JSON."},
+                {"role": "user", "content": prompt},
+            ],
+            response_format={"type": "json_object"},
+            temperature=0.0,
+        )
+        return response.choices[0].message.content or ""

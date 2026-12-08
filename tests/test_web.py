@@ -192,3 +192,117 @@ def test_default_service_factory_loads_dotenv(monkeypatch):
     web_app.default_service_factory("video.mp4", "transcript", "markdown", None)
 
     assert called == [True]
+
+
+def test_ask_unknown_job_returns_404():
+    client = TestClient(create_app())
+    response = client.post("/api/jobs/nonexistent/ask", json={"question": "What happened?"})
+    assert response.status_code == 404
+
+
+def test_ask_unfinished_job_returns_409():
+    app = create_app()
+    job = app.state.store.create()
+    app.state.store.update(job.id, status="running", stage="Transcribing")
+    client = TestClient(app)
+
+    response = client.post(f"/api/jobs/{job.id}/ask", json={"question": "What happened?"})
+    assert response.status_code == 409
+
+
+def test_ask_failed_job_returns_409_and_keeps_no_evidence():
+    app = create_app(
+        service_factory=service_factory(error=InvalidPathError("File not found: x"))
+    )
+    client = TestClient(app)
+    job_id = client.post(
+        "/api/jobs",
+        json={"source": "x.mp4", "mode": "transcript", "output_format": "markdown"},
+    ).json()["job_id"]
+    wait_for_job(client, job_id)
+
+    stored = app.state.store.get(job_id)
+    assert stored is not None
+    assert stored.evidence is None
+
+    response = client.post(f"/api/jobs/{job_id}/ask", json={"question": "Anything?"})
+    assert response.status_code == 409
+
+
+def test_ask_empty_question_returns_400():
+    from src.providers.qa import EvidenceChunk, JobEvidence
+
+    class ServiceWithEvidence(FakeService):
+        def __init__(self):
+            super().__init__(output="SUMMARY")
+            self.last_evidence = JobEvidence(
+                grounding="transcript",
+                chunks=(EvidenceChunk("00:00", "Hello world"),),
+            )
+
+    app = create_app(service_factory=lambda *_: ServiceWithEvidence())
+    client = TestClient(app)
+    job_id = client.post(
+        "/api/jobs", json={"source": "video.mp4", "mode": "transcript"}
+    ).json()["job_id"]
+    wait_for_job(client, job_id)
+
+    response = client.post(f"/api/jobs/{job_id}/ask", json={"question": "   "})
+    assert response.status_code == 400
+
+
+@pytest.mark.parametrize("grounding", ["transcript", "summary"])
+def test_ask_completed_job_returns_grounded_answer(grounding):
+    from src.providers.qa import AnswerResult, Citation, EvidenceChunk, JobEvidence
+
+    evidence = JobEvidence(
+        grounding=grounding,
+        chunks=(EvidenceChunk("01:20", "The deployment pipeline runs pytest."),),
+    )
+
+    class ServiceWithEvidence(FakeService):
+        def __init__(self):
+            super().__init__(output="SUMMARY")
+            self.last_evidence = evidence
+
+    class FakeQA:
+        def answer(self, question, job_evidence):
+            assert question == "What runs in the deployment pipeline?"
+            assert job_evidence == evidence
+            return AnswerResult(
+                answer="The deployment pipeline runs pytest.",
+                citations=(Citation("01:20", "The deployment pipeline runs pytest."),),
+                grounding=job_evidence.grounding,
+                found=True,
+            )
+
+    app = create_app(
+        service_factory=lambda *_: ServiceWithEvidence(),
+        qa_factory=lambda: FakeQA(),
+    )
+    client = TestClient(app)
+    job_id = client.post(
+        "/api/jobs",
+        json={"source": "video.mp4", "mode": "transcript" if grounding == "transcript" else "multimodal"},
+    ).json()["job_id"]
+    wait_for_job(client, job_id)
+
+    response = client.post(
+        f"/api/jobs/{job_id}/ask",
+        json={"question": "What runs in the deployment pipeline?"},
+    )
+    assert response.status_code == 200
+    assert response.json() == {
+        "answer": "The deployment pipeline runs pytest.",
+        "citations": [{"time": "01:20", "quote": "The deployment pipeline runs pytest."}],
+        "grounding": grounding,
+        "found": True,
+    }
+
+
+def test_index_includes_minimal_question_ui():
+    client = TestClient(create_app())
+    html = client.get("/").text
+    assert "/ask" in html
+    assert "qa-question" in html
+    assert "qa-answers" in html
