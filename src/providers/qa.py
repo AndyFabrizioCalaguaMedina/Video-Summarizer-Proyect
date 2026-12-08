@@ -2,6 +2,7 @@
 
 import json
 import re
+from collections import Counter
 from dataclasses import dataclass
 from typing import Literal, Sequence
 
@@ -14,6 +15,32 @@ GroundingKind = Literal["transcript", "summary"]
 _TOKEN_RE = re.compile(r"[a-zA-Z0-9\u00C0-\u024F]{2,}")
 _STOPWORDS = frozenset(
     {
+        # English function words (1-2+ chars)
+        "a",
+        "am",
+        "an",
+        "as",
+        "at",
+        "be",
+        "by",
+        "do",
+        "go",
+        "he",
+        "if",
+        "in",
+        "is",
+        "it",
+        "me",
+        "my",
+        "no",
+        "of",
+        "on",
+        "or",
+        "so",
+        "to",
+        "up",
+        "us",
+        "we",
         "the",
         "and",
         "for",
@@ -44,7 +71,35 @@ _STOPWORDS = frozenset(
         "your",
         "their",
         "there",
+        # Spanish function words (1-2+ chars)
+        "e",
+        "o",
+        "u",
+        "y",
+        "al",
+        "de",
+        "el",
+        "en",
+        "es",
+        "ha",
+        "la",
+        "le",
+        "lo",
+        "mi",
+        "ni",
+        "os",
+        "se",
+        "si",
+        "sí",
+        "su",
+        "te",
+        "tu",
+        "tú",
+        "un",
+        "va",
+        "ya",
         "que",
+        "qué",
         "los",
         "las",
         "del",
@@ -54,12 +109,18 @@ _STOPWORDS = frozenset(
         "una",
         "uno",
         "como",
+        "cómo",
         "cual",
+        "cuál",
         "cuando",
+        "cuándo",
         "donde",
+        "dónde",
         "sobre",
         "este",
         "esta",
+        "está",
+        "más",
         "son",
         "fue",
     }
@@ -106,9 +167,11 @@ class AnswerResult:
 
 
 def _tokenize(text: str) -> set[str]:
-    raw_tokens = {match.group(0).lower() for match in _TOKEN_RE.finditer(text or "")}
-    filtered = {tok for tok in raw_tokens if tok not in _STOPWORDS}
-    return filtered or raw_tokens
+    return {
+        token
+        for match in _TOKEN_RE.finditer(text or "")
+        if (token := match.group(0).lower()) not in _STOPWORDS
+    }
 
 
 def retrieve_excerpts(
@@ -116,18 +179,30 @@ def retrieve_excerpts(
     chunks: Sequence[EvidenceChunk],
     top_k: int = 5,
 ) -> list[EvidenceChunk]:
-    """Select up to top_k timestamped chunks ranked by keyword overlap."""
+    """Select up to top_k timestamped chunks ranked by discriminative keyword overlap."""
     query_tokens = _tokenize(question)
     if not query_tokens or not chunks or top_k <= 0:
         return []
 
+    chunk_token_sets = [_tokenize(chunk.text) for chunk in chunks]
+    ubiquitous: set[str] = set()
+    if len(chunks) >= 2:
+        doc_freq: Counter[str] = Counter()
+        for tokens in chunk_token_sets:
+            doc_freq.update(tokens)
+        half = len(chunks) / 2
+        ubiquitous = {tok for tok, count in doc_freq.items() if count > half}
+
+    discriminative_query = query_tokens - ubiquitous
+    if not discriminative_query:
+        return []
+
     scored: list[tuple[int, float, int, EvidenceChunk]] = []
-    for index, chunk in enumerate(chunks):
-        chunk_tokens = _tokenize(chunk.text)
-        overlap = len(query_tokens & chunk_tokens)
+    for index, (chunk, chunk_tokens) in enumerate(zip(chunks, chunk_token_sets)):
+        overlap = len(discriminative_query & chunk_tokens)
         if overlap <= 0:
             continue
-        ratio = overlap / len(query_tokens)
+        ratio = overlap / len(discriminative_query)
         scored.append((overlap, ratio, -index, chunk))
 
     scored.sort(key=lambda item: (item[0], item[1], item[2]), reverse=True)

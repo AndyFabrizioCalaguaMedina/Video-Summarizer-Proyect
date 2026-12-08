@@ -120,3 +120,32 @@ def test_question_answerer_respects_model_not_found_and_summary_grounding():
 def test_parse_answer_payload_rejects_invalid_json():
     with pytest.raises(ProviderError):
         parse_answer_payload("not json", grounding="transcript")
+
+
+def test_retrieve_excerpts_ignores_spanish_function_words_off_topic():
+    chunks = (
+        EvidenceChunk("00:00", "hablamos del presupuesto anual de marketing"),
+    )
+
+    hits = retrieve_excerpts("cual es la receta del pan de masa madre", chunks)
+    assert hits == []
+
+    qa = QuestionAnswerer(ProviderConfig(gemini_api_key="key"), llm=lambda _: "{}")
+    result = qa.answer(
+        "cual es la receta del pan de masa madre",
+        JobEvidence(grounding="transcript", chunks=chunks),
+    )
+    assert result.found is False
+    assert result.citations == ()
+
+
+def test_retrieve_excerpts_ignores_ubiquitous_tokens_present_in_all_chunks():
+    chunks = (
+        EvidenceChunk("00:00", "Este bloque explica arquitectura de microservicios."),
+        EvidenceChunk("01:00", "Este bloque revisa pruebas unitarias en Python."),
+        EvidenceChunk("02:00", "Este bloque muestra despliegue continuo con Docker."),
+    )
+
+    hits = retrieve_excerpts("Que bloque cocina pasta italiana?", chunks)
+
+    assert hits == []
