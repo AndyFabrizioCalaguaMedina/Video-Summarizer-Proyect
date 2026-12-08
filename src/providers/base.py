@@ -19,6 +19,20 @@ def format_mmss(seconds: float) -> str:
     return f"{minutes:02d}:{secs:02d}"
 
 
+def _time_to_seconds(value) -> float | None:
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return float(value)
+    text = str(value).strip()
+    match = _MMSS_RE.match(text)
+    if match:
+        return int(match.group(1)) * 60 + int(match.group(2))
+    parts = text.split(":")
+    if len(parts) == 3 and all(part.isdigit() for part in parts):
+        hours, minutes, seconds = (int(part) for part in parts)
+        return hours * 3600 + minutes * 60 + seconds
+    return None
+
+
 def normalize_time(value) -> str:
     """Normalize provider timestamps to MM:SS when possible."""
     if isinstance(value, (int, float)) and not isinstance(value, bool):
@@ -32,6 +46,25 @@ def normalize_time(value) -> str:
         hours, minutes, seconds = (int(part) for part in parts)
         return f"{hours * 60 + minutes:02d}:{seconds:02d}"
     return text
+
+
+def shift_time(value, offset_seconds: float) -> str:
+    """Shift a timestamp by an offset, keeping the MM:SS format."""
+    seconds = _time_to_seconds(value)
+    if seconds is None:
+        return str(value).strip()
+    return format_mmss(seconds + float(offset_seconds))
+
+
+def _int_env(values, name: str, default: int) -> int:
+    raw = values.get(name)
+    if raw is None:
+        return default
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        return default
+    return value if value > 0 else default
 
 
 @dataclass(frozen=True)
@@ -63,6 +96,8 @@ class ProviderConfig:
     gemini_model: str = "gemini-2.5-flash"
     whisper_model: str = "base"
     ffprobe_path: str = "ffprobe"
+    transcript_chunk_chars: int = 12000
+    multimodal_segment_seconds: int = 1800
 
     @classmethod
     def from_env(cls, env=None) -> "ProviderConfig":
@@ -76,6 +111,10 @@ class ProviderConfig:
             gemini_model=(values.get("GEMINI_MODEL") or "gemini-2.5-flash").strip(),
             whisper_model=(values.get("WHISPER_MODEL") or "base").strip(),
             ffprobe_path=(values.get("FFPROBE_PATH") or "ffprobe").strip(),
+            transcript_chunk_chars=_int_env(values, "TRANSCRIPT_CHUNK_CHARS", 12000),
+            multimodal_segment_seconds=_int_env(
+                values, "MULTIMODAL_SEGMENT_SECONDS", 1800
+            ),
         )
 
     def with_overrides(self, **overrides) -> "ProviderConfig":
@@ -85,6 +124,18 @@ class ProviderConfig:
 
 class SummarizerProvider(ABC):
     """Strategy contract for summarization backends."""
+
+    progress = None
+
+    def set_progress(self, callback) -> None:
+        self.progress = callback
+
+    def _report(self, message: str) -> None:
+        if self.progress is not None:
+            try:
+                self.progress(message)
+            except Exception:
+                pass
 
     @abstractmethod
     def summarize(self, asset: MediaAsset) -> SummaryResult:

@@ -1,5 +1,7 @@
 """Transcript mode: faster-whisper transcription plus a text LLM."""
 
+import json
+
 from src.ingestor.base import MediaAsset
 from src.summarizer.errors import NoAudioStreamError, ProviderError
 
@@ -7,11 +9,29 @@ from .base import (
     ProviderConfig,
     SummarizerProvider,
     SummaryResult,
-    format_mmss,
     parse_summary_payload,
 )
+from .chunking import chunk_segments
 
 SUMMARY_INSTRUCTIONS = """You summarize a video from its transcript.
+Return only a JSON object with this exact shape:
+{
+  "executive_summary": "one paragraph",
+  "timestamps": [{"time": "MM:SS", "description": "what happens"}],
+  "conclusions": ["first", "second", "third"]
+}
+Rules: exactly 3 conclusions; timestamps use MM:SS; no markdown fences; no extra keys."""
+
+CHUNK_INSTRUCTIONS = """You summarize one CHUNK of a longer video transcript.
+Return only a JSON object with this exact shape:
+{
+  "chunk_summary": "one paragraph for this chunk",
+  "timestamps": [{"time": "MM:SS", "description": "what happens"}],
+  "key_points": ["point 1", "point 2"]
+}
+Rules: timestamps use MM:SS; no markdown fences; no extra keys."""
+
+REDUCE_INSTRUCTIONS = """You combine partial summaries into a FINAL video summary.
 Return only a JSON object with this exact shape:
 {
   "executive_summary": "one paragraph",
@@ -24,10 +44,11 @@ Rules: exactly 3 conclusions; timestamps use MM:SS; no markdown fences; no extra
 class TranscriptProvider(SummarizerProvider):
     """Transcribe audio, then ask a text LLM for a structured summary."""
 
-    def __init__(self, config: ProviderConfig, transcriber=None, llm=None):
+    def __init__(self, config: ProviderConfig, transcriber=None, llm=None, progress=None):
         self._config = config
         self._transcriber = transcriber
         self._llm = llm
+        self.progress = progress
 
     def summarize(self, asset: MediaAsset) -> SummaryResult:
         if not asset.has_audio:
@@ -46,16 +67,39 @@ class TranscriptProvider(SummarizerProvider):
         if not segments:
             raise ProviderError("No speech was detected in the audio track.")
 
-        prompt = self._build_prompt(self._render_transcript(segments))
+        chunks = chunk_segments(
+            segments, max_chars=self._config.transcript_chunk_chars
+        )
+        if not chunks:
+            raise ProviderError("No speech was detected in the audio track.")
+
         llm = self._llm or self._default_llm
+
+        if len(chunks) == 1:
+            self._report("Summarizing transcript")
+            payload = self._call_llm(llm, self._build_prompt(chunks[0]))
+            return parse_summary_payload(payload)
+
+        partials = []
+        for index, chunk in enumerate(chunks, start=1):
+            self._report(f"Summarizing chunk {index}/{len(chunks)}")
+            raw = self._call_llm(
+                llm, self._build_chunk_prompt(chunk, index, len(chunks))
+            )
+            partials.append(self._parse_chunk(raw, index))
+
+        self._report("Combining partial summaries")
+        raw = self._call_llm(llm, self._build_reduce_prompt(partials))
+        return parse_summary_payload(raw)
+
+    @staticmethod
+    def _call_llm(llm, prompt: str) -> str:
         try:
-            payload = llm(prompt)
+            return llm(prompt)
         except ProviderError:
             raise
         except Exception as exc:
             raise ProviderError(f"Text LLM request failed: {exc}") from exc
-
-        return parse_summary_payload(payload)
 
     @staticmethod
     def _segment_value(segment, key, default=None):
@@ -63,17 +107,48 @@ class TranscriptProvider(SummarizerProvider):
             return segment.get(key, default)
         return getattr(segment, key, default)
 
-    def _render_transcript(self, segments) -> str:
-        lines = []
-        for segment in segments:
-            start = self._segment_value(segment, "start", 0.0) or 0.0
-            text = str(self._segment_value(segment, "text", "")).strip()
-            if text:
-                lines.append(f"[{format_mmss(start)}] {text}")
-        return "\n".join(lines)
-
     def _build_prompt(self, transcript: str) -> str:
         return f"{SUMMARY_INSTRUCTIONS}\n\nTranscript:\n{transcript}\n"
+
+    def _build_chunk_prompt(self, chunk: str, index: int, total: int) -> str:
+        return (
+            f"{CHUNK_INSTRUCTIONS}\n\n"
+            f"Transcript chunk {index}/{total}:\n{chunk}\n"
+        )
+
+    def _build_reduce_prompt(self, partials) -> str:
+        return (
+            f"{REDUCE_INSTRUCTIONS}\n\n"
+            f"Partial summaries:\n{json.dumps(partials, ensure_ascii=False)}\n"
+        )
+
+    def _parse_chunk(self, raw: str, index: int) -> dict:
+        try:
+            data = json.loads(raw)
+        except (TypeError, json.JSONDecodeError) as exc:
+            raise ProviderError(
+                f"Chunk {index} returned invalid JSON: {exc}"
+            ) from exc
+        if not isinstance(data, dict):
+            raise ProviderError(f"Chunk {index} JSON must be an object")
+
+        summary = data.get("chunk_summary") or data.get("executive_summary")
+        if not isinstance(summary, str) or not summary.strip():
+            raise ProviderError(f"Chunk {index} is missing chunk_summary")
+
+        key_points = data.get("key_points") or data.get("conclusions") or []
+        if not isinstance(key_points, list):
+            raise ProviderError(f"Chunk {index} key_points must be a list")
+
+        timestamps = data.get("timestamps") or []
+        if not isinstance(timestamps, list):
+            raise ProviderError(f"Chunk {index} timestamps must be a list")
+
+        return {
+            "chunk_summary": summary.strip(),
+            "key_points": [str(point).strip() for point in key_points],
+            "timestamps": timestamps,
+        }
 
     def _default_transcriber(self, path: str):
         try:

@@ -92,3 +92,39 @@ def test_run_cleans_temp_files_even_on_provider_error(tmp_path):
         service.run("https://youtu.be/abc", mode="multimodal")
 
     assert not temp_dir.exists()
+
+
+def test_run_reports_pipeline_progress(tmp_path):
+    messages = []
+    service = VideoSummarizerService(
+        ingestor=FakeIngestor(make_asset(tmp_path)),
+        provider=FakeProvider(result=sample_result()),
+        formatter=MarkdownFormatter(),
+    )
+
+    service.run("clip.mp4", progress=messages.append)
+
+    assert "Ingesting source" in messages
+    assert "Summarizing" in messages
+    assert "Formatting output" in messages
+
+
+def test_run_passes_progress_to_provider(tmp_path):
+    class ProgressProvider(FakeProvider):
+        def __init__(self):
+            super().__init__(result=sample_result())
+            self.progress = None
+
+        def set_progress(self, callback):
+            self.progress = callback
+
+    provider = ProgressProvider()
+    service = VideoSummarizerService(
+        ingestor=FakeIngestor(make_asset(tmp_path)),
+        provider=provider,
+        formatter=MarkdownFormatter(),
+    )
+
+    service.run("clip.mp4", progress=lambda message: None)
+
+    assert provider.progress is not None

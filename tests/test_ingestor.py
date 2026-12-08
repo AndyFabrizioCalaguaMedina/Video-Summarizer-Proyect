@@ -5,7 +5,12 @@ import pytest
 
 from src.ingestor.factory import create_ingestor
 from src.ingestor.local import LocalFileIngestor
-from src.ingestor.youtube import YouTubeIngestor, is_youtube_url
+from src.ingestor.youtube import (
+    UrlIngestor,
+    YouTubeIngestor,
+    is_supported_url,
+    is_youtube_url,
+)
 from src.summarizer.errors import BrokenUrlError, IngestionError, InvalidPathError
 
 
@@ -152,3 +157,48 @@ def test_youtube_without_audio_sets_flag():
 
     assert asset.has_audio is False
     assert asset.duration_sec == 10.0
+
+
+def test_is_supported_url_accepts_http_and_rejects_paths():
+    assert is_supported_url("https://x.com/user/status/1")
+    assert is_supported_url("http://example.com/video")
+    assert not is_supported_url("clip.mp4")
+
+
+def test_factory_returns_url_ingestor_for_twitter():
+    assert isinstance(create_ingestor("https://x.com/user/status/1"), UrlIngestor)
+
+
+def test_twitter_url_success_returns_url_asset():
+    def downloader(url, outdir):
+        path = Path(outdir) / "tweet.mp4"
+        path.write_bytes(b"video")
+        return path
+
+    runner = lambda command: FakeCompleted(
+        stdout=probe_payload(has_audio=True, duration="12.0")
+    )
+    asset = UrlIngestor(downloader=downloader, runner=runner).ingest(
+        "https://x.com/user/status/1"
+    )
+
+    assert asset.source_type == "url"
+    assert asset.has_audio is True
+    assert asset.duration_sec == 12.0
+    assert asset.path.exists()
+
+
+def test_url_duration_comes_from_ffprobe():
+    def downloader(url, outdir):
+        path = Path(outdir) / "long.mp4"
+        path.write_bytes(b"video")
+        return path
+
+    runner = lambda command: FakeCompleted(
+        stdout=probe_payload(has_audio=True, duration="3725.0")
+    )
+    asset = UrlIngestor(downloader=downloader, runner=runner).ingest(
+        "https://youtu.be/long"
+    )
+
+    assert asset.duration_sec == 3725.0

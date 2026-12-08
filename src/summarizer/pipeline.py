@@ -14,7 +14,9 @@ class VideoSummarizerService:
         self._provider = provider
         self._formatter = formatter
 
-    def run(self, source: str, mode: str = "transcript") -> str:
+    def run(self, source: str, mode: str = "transcript", progress=None) -> str:
+        report = progress or (lambda _message: None)
+        report("Ingesting source")
         asset = self._ingestor.ingest(source)
         try:
             if mode == "transcript" and not asset.has_audio:
@@ -22,7 +24,13 @@ class VideoSummarizerService:
                     f"No audio stream detected in {asset.path.name}; transcript mode requires audio."
                 )
             provider = self._provider() if callable(self._provider) else self._provider
+            if progress is not None:
+                setter = getattr(provider, "set_progress", None)
+                if setter is not None:
+                    setter(progress)
+            report("Summarizing")
             result = provider.summarize(asset)
+            report("Formatting output")
             return self._formatter.format(result)
         finally:
             self._cleanup(asset.temp_files)

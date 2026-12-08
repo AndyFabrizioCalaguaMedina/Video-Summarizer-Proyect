@@ -1,4 +1,5 @@
 import json
+from pathlib import Path
 
 import pytest
 
@@ -15,13 +16,13 @@ from src.providers.transcript_provider import TranscriptProvider
 from src.summarizer.errors import NoAudioStreamError, ProviderError
 
 
-def make_asset(tmp_path, has_audio=True):
+def make_asset(tmp_path, has_audio=True, duration_sec=10.0):
     path = tmp_path / "clip.mp4"
     path.write_bytes(b"video")
     return MediaAsset(
         path=path,
         source_type="local",
-        duration_sec=10.0,
+        duration_sec=duration_sec,
         has_audio=has_audio,
         original_source=str(path),
     )
@@ -246,3 +247,142 @@ def test_multimodal_provider_failed_upload_state_raises_provider_error(tmp_path)
     with pytest.raises(ProviderError, match="failed"):
         provider.summarize(make_asset(tmp_path))
     assert client.files.deleted == ["files/failed"]
+
+
+def test_transcript_provider_chunks_long_transcript(tmp_path):
+    segments = [
+        {"start": 0, "text": "a" * 80},
+        {"start": 60, "text": "b" * 80},
+        {"start": 120, "text": "c" * 80},
+    ]
+    calls = []
+
+    def llm(prompt):
+        calls.append(prompt)
+        if "CHUNK" in prompt:
+            return json.dumps(
+                {
+                    "chunk_summary": "part",
+                    "timestamps": [{"time": "00:01", "description": "x"}],
+                    "key_points": ["p"],
+                }
+            )
+        return valid_payload()
+
+    provider = TranscriptProvider(
+        ProviderConfig(gemini_api_key="key", transcript_chunk_chars=100),
+        transcriber=lambda path: segments,
+        llm=llm,
+    )
+    result = provider.summarize(make_asset(tmp_path))
+
+    assert result.conclusions == ("A", "B", "C")
+    assert len(calls) == 4
+    assert sum("CHUNK" in prompt for prompt in calls) == 3
+    assert any("FINAL" in prompt for prompt in calls)
+
+
+def test_transcript_provider_reports_chunk_progress(tmp_path):
+    segments = [
+        {"start": 0, "text": "a" * 80},
+        {"start": 60, "text": "b" * 80},
+        {"start": 120, "text": "c" * 80},
+    ]
+    messages = []
+
+    def llm(prompt):
+        if "CHUNK" in prompt:
+            return json.dumps(
+                {"chunk_summary": "part", "timestamps": [], "key_points": []}
+            )
+        return valid_payload()
+
+    provider = TranscriptProvider(
+        ProviderConfig(gemini_api_key="key", transcript_chunk_chars=100),
+        transcriber=lambda path: segments,
+        llm=llm,
+        progress=messages.append,
+    )
+    provider.summarize(make_asset(tmp_path))
+
+    assert any("Summarizing chunk 1/3" in message for message in messages)
+    assert any("Combining partial summaries" in message for message in messages)
+
+
+class ScriptedModels:
+    def __init__(self, scripts):
+        self.scripts = list(scripts)
+        self.calls = []
+
+    def generate_content(self, **kwargs):
+        self.calls.append(kwargs)
+        contents = kwargs.get("contents")
+        prompt = contents[0] if isinstance(contents, list) else contents
+        for marker, text in self.scripts:
+            if marker in prompt:
+                return type("Response", (), {"text": text})()
+        return type("Response", (), {"text": self.scripts[-1][1]})()
+
+
+class MultiFakeFiles:
+    def __init__(self):
+        self.uploaded = []
+        self.deleted = []
+        self._counter = 0
+
+    def upload(self, file):
+        self._counter += 1
+        self.uploaded.append(file)
+        return type(
+            "Uploaded",
+            (),
+            {
+                "name": f"files/{self._counter}",
+                "state": type("State", (), {"name": "ACTIVE"})(),
+            },
+        )()
+
+    def delete(self, name):
+        self.deleted.append(name)
+
+
+class MultiFakeClient:
+    def __init__(self, scripts):
+        self.files = MultiFakeFiles()
+        self.models = ScriptedModels(scripts)
+
+
+def test_multimodal_provider_segments_long_video(tmp_path):
+    workdirs = []
+
+    def segmenter(path, segment_seconds, workdir):
+        workdirs.append(Path(workdir))
+        files = []
+        for index in range(2):
+            target = Path(workdir) / f"segment_{index}.mp4"
+            target.write_bytes(b"video")
+            files.append(target)
+        return files
+
+    chunk_payload = json.dumps(
+        {
+            "chunk_summary": "part",
+            "timestamps": [{"time": "00:10", "description": "x"}],
+            "key_points": ["p"],
+        }
+    )
+    client = MultiFakeClient(
+        [("SEGMENT", chunk_payload), ("FINAL", valid_payload())]
+    )
+    provider = MultimodalProvider(
+        ProviderConfig(gemini_api_key="key", multimodal_segment_seconds=1800),
+        client=client,
+        segmenter=segmenter,
+    )
+    result = provider.summarize(make_asset(tmp_path, duration_sec=4000.0))
+
+    assert result.conclusions == ("A", "B", "C")
+    assert len(client.models.calls) == 3
+    assert len(client.files.deleted) == 2
+    assert "30:10" in str(client.models.calls[-1])
+    assert not workdirs[0].exists()

@@ -2,11 +2,10 @@
 
 from .base import MediaIngestor
 from .local import LocalFileIngestor
-from .youtube import YouTubeIngestor
+from .youtube import UrlIngestor, is_supported_url
 
 
 def create_ingestor(source: str, ffprobe_path: str = "ffprobe") -> MediaIngestor:
-    normalized = source.strip().lower()
-    if normalized.startswith(("http://", "https://")):
-        return YouTubeIngestor(ffprobe_path=ffprobe_path)
+    if is_supported_url(source):
+        return UrlIngestor(ffprobe_path=ffprobe_path)
     return LocalFileIngestor(ffprobe_path=ffprobe_path)
