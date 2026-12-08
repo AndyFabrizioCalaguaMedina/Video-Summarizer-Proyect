@@ -1,10 +1,12 @@
 """Local FastAPI web app with a background job API."""
 
+import shutil
 import tempfile
 import threading
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -37,15 +39,33 @@ class Job:
 
 
 class JobStore:
-    def __init__(self):
+    def __init__(self, max_jobs: int = 100):
         self._jobs: dict[str, Job] = {}
         self._lock = threading.Lock()
+        self._max_jobs = max_jobs
 
     def create(self) -> Job:
         job = Job(id=uuid.uuid4().hex)
         with self._lock:
+            self._prune_locked()
             self._jobs[job.id] = job
         return job
+
+    def _prune_locked(self) -> None:
+        while len(self._jobs) >= self._max_jobs:
+            removable = next(
+                (
+                    job_id
+                    for job_id, job in self._jobs.items()
+                    if job.status in ("done", "error")
+                ),
+                None,
+            )
+            if removable is None:
+                removable = next(iter(self._jobs), None)
+            if removable is None:
+                return
+            self._jobs.pop(removable, None)
 
     def update(self, job_id: str, **changes) -> None:
         with self._lock:
@@ -80,9 +100,18 @@ def default_service_factory(source, mode, output_format, progress):
 
 def create_app(service_factory=None) -> FastAPI:
     service_factory = service_factory or default_service_factory
-    app = FastAPI(title="Video Summarizer", version="1.0.0")
     store = JobStore()
     executor = ThreadPoolExecutor(max_workers=2)
+    upload_dirs: dict[str, Path] = {}
+
+    @asynccontextmanager
+    async def lifespan(_app):
+        try:
+            yield
+        finally:
+            executor.shutdown(wait=False, cancel_futures=True)
+
+    app = FastAPI(title="Video Summarizer", version="1.0.0", lifespan=lifespan)
     app.state.store = store
     app.state.executor = executor
 
@@ -107,6 +136,10 @@ def create_app(service_factory=None) -> FastAPI:
                 stage="Failed",
                 error=f"Unexpected error: {exc}",
             )
+        finally:
+            uploaded_dir = upload_dirs.pop(source, None)
+            if uploaded_dir is not None:
+                shutil.rmtree(uploaded_dir, ignore_errors=True)
 
     @app.get("/", response_class=HTMLResponse)
     def index():
@@ -144,7 +177,9 @@ def create_app(service_factory=None) -> FastAPI:
         suffix = Path(file.filename or "upload.mp4").suffix or ".mp4"
         target_dir = Path(tempfile.mkdtemp(prefix="video-upload-"))
         target = target_dir / f"upload{suffix}"
-        target.write_bytes(await file.read())
+        with target.open("wb") as sink:
+            shutil.copyfileobj(file.file, sink, length=1024 * 1024)
+        upload_dirs[str(target)] = target_dir
         return {"path": str(target), "filename": file.filename}
 
     return app

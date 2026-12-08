@@ -16,10 +16,10 @@ Branch: `feature/video-summarizer-cli` (repo currently has no commits). Delivery
 - **S9 — Output formats.** Markdown contains `## Executive Summary`, `## Timestamps` with `- [MM:SS] description` bullets, and `## Key Conclusions` with exactly 3 numbered items. JSON contains `executive_summary`, `timestamps[{time, description}]`, and `conclusions` (exactly 3). Times are normalized to `MM:SS`.
 - **S10 — CLI.** `python -m src.cli.main SOURCE [--mode transcript|multimodal] [--format markdown|json] [--output PATH]`. Success exits `0`. Domain errors (`InvalidPathError`, `BrokenUrlError`, `NoAudioStreamError`, `ProviderError`) exit non-zero with a one-line `error: ...` on stderr and no traceback. `--output` writes the rendered document to a file instead of stdout.
 - **S11 — Pipeline.** `VideoSummarizerService.run(source, mode)` ingests, enforces the transcript audio requirement, summarizes, formats, and always cleans temporary files, including when the provider fails.
-- **S12 — Generic URL ingestion.** Any `http(s)` URL supported by `yt-dlp` (YouTube, Twitter/X, and others) is accepted, not only YouTube. Duration comes from the downloader metadata when available. A non-URL string stays local; an unreachable or unsupported URL raises `BrokenUrlError`.
+- **S12 — Generic URL ingestion.** Any `http(s)` URL supported by `yt-dlp` (YouTube, Twitter/X, and others) is accepted, not only YouTube. Duration and audio presence come from `ffprobe` on the downloaded file. A non-URL string stays local; an unreachable or unsupported URL raises `BrokenUrlError`.
 - **S13 — Long transcript map-reduce.** Transcripts longer than `TRANSCRIPT_CHUNK_CHARS` (default 12000) are split into overlapping timestamped chunks. Each chunk is summarized into partial JSON, then a final reduce call produces the `SummaryResult` with exactly 3 conclusions. Short transcripts keep the single-call path.
 - **S14 — Long multimodal segmentation.** Videos longer than `MULTIMODAL_SEGMENT_SECONDS` (default 1800) are split with `ffmpeg` into time segments, each segment is summarized through the Files API, and a final reduce call combines them. Segment files are always cleaned.
-- **S15 — Local web app.** A FastAPI app serves an intuitive single-page UI and a job API: `GET /`, `POST /api/jobs`, `GET /api/jobs/{id}`, `POST /api/upload`, `GET /api/health`. Long jobs run in a background executor and expose `queued`/`running`/`done`/`error`, a human-readable stage, the rendered output, and the error message.
+- **S15 — Local web app.** A FastAPI app serves an intuitive single-page UI and a job API: `GET /`, `POST /api/jobs`, `GET /api/jobs/{id}`, `POST /api/upload`, `GET /api/health`. Long jobs run in a background executor and expose `queued`/`running`/`done`/`error`, a human-readable stage, the rendered output, and the error message. Uploads are streamed to disk in chunks, never buffered whole in memory, so multi-gigabyte videos do not exhaust RAM. The temporary upload directory is removed when its job finishes, on success and on failure. The job store keeps at most `max_jobs` (default 100) entries, evicting finished jobs first, and the executor shuts down with the app.
 - **S16 — Progress reporting.** The pipeline and providers accept a progress callback and emit stages (`Ingesting`, `Transcribing`, `Summarizing chunk i/n`, `Combining partial summaries`, `Formatting output`). The web job store exposes the latest stage.
 - **S17 — Web dependencies and docs.** `requirements.txt` adds `fastapi`, `uvicorn`, and `python-multipart`; `requirements-dev.txt` adds `httpx` for `TestClient`. `README.md` documents how to run the web app.
 
@@ -100,3 +100,18 @@ Evidence: `pytest` 73 passed; `compileall` exit 0; `from src.web.app import app`
 Final checks after the commits: `pytest` 73 passed; CLI `--help` exit 0; missing file prints `error: File not found: nope.mp4` and exits 2; `npm test` 15 passed. Live server smoke on port 8011: `GET /api/health` returned `{"status": "ok"}` and `GET /` returned 200 with the UI containing `/api/jobs`.
 
 Split into two reviewable commits on `feature/video-summarizer-cli`: `7e832dc` (generic URL + long-video backend, 712 authored lines) and `fb57824` (FastAPI web app, docs, web deps, 562 authored lines). The 400-line heuristic was exceeded by the backend unit because the transcript and multimodal long-video paths share the same config, progress and cleanup plumbing; splitting them would duplicate that contract. Pre-existing Node.js files and `.atl/` remain untracked and outside the commits.
+
+### L11 - Web app defect fixes (2026-12-08)
+
+Found four real defects in the web layer while reviewing the code:
+
+1. `POST /api/upload` used `await file.read()`, buffering the whole video in RAM. A >1h video is multi-gigabyte, so uploads could exhaust memory.
+2. Uploaded temporary directories were never deleted: `LocalFileIngestor` reports no `temp_files`, so the pipeline cleanup never saw them. Every upload leaked a full video on disk.
+3. `JobStore` kept every job forever, so a long-running server grew without bound.
+4. The `ThreadPoolExecutor` was never shut down, leaving threads alive after shutdown.
+
+Fixed in `src/web/app.py`: streamed uploads with `shutil.copyfileobj` in 1 MB chunks, an `upload_dirs` registry whose entries are removed in the job's `finally`, a `JobStore(max_jobs=100)` that evicts finished jobs first, and a lifespan handler that shuts the executor down.
+
+Tests added first and observed RED (5 failures) in `tests/test_web.py`: streaming (asserted by patching `UploadFile.read` to raise), upload cleanup on success and on failure, job pruning, and executor shutdown. After the fix: `pytest` 78 passed.
+
+Also corrected S12, which claimed duration came from downloader metadata while the implementation always uses `ffprobe`, and extended S15 with the upload, cleanup, pruning and shutdown rules.

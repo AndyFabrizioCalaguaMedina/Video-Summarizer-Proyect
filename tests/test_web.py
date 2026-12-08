@@ -1,6 +1,8 @@
+import shutil
 import time
 from pathlib import Path
 
+import pytest
 from fastapi.testclient import TestClient
 
 from src.summarizer.errors import InvalidPathError
@@ -103,5 +105,79 @@ def test_upload_saves_file(tmp_path):
     )
     assert response.status_code == 200
     data = response.json()
-    assert data["filename"] == "clip.mp4"
-    assert Path(data["path"]).read_bytes() == b"video-bytes"
+    try:
+        assert data["filename"] == "clip.mp4"
+        assert Path(data["path"]).read_bytes() == b"video-bytes"
+    finally:
+        shutil.rmtree(Path(data["path"]).parent, ignore_errors=True)
+
+
+def test_upload_streams_instead_of_buffering(monkeypatch):
+    from starlette.datastructures import UploadFile as StarletteUploadFile
+
+    def fail_read(self, *args, **kwargs):
+        raise AssertionError("upload must stream, not read() the whole file")
+
+    monkeypatch.setattr(StarletteUploadFile, "read", fail_read)
+    client = TestClient(create_app())
+    payload = b"x" * (2 * 1024 * 1024)
+    response = client.post(
+        "/api/upload", files={"file": ("big.mp4", payload, "video/mp4")}
+    )
+
+    assert response.status_code == 200
+    data = response.json()
+    try:
+        assert Path(data["path"]).stat().st_size == len(payload)
+    finally:
+        shutil.rmtree(Path(data["path"]).parent, ignore_errors=True)
+
+
+def test_upload_dir_is_removed_after_job():
+    client = TestClient(create_app(service_factory=service_factory(output="X")))
+    uploaded = client.post(
+        "/api/upload", files={"file": ("c.mp4", b"data", "video/mp4")}
+    ).json()
+    response = client.post(
+        "/api/jobs",
+        json={"source": uploaded["path"], "mode": "transcript"},
+    )
+    wait_for_job(client, response.json()["job_id"])
+
+    assert not Path(uploaded["path"]).parent.exists()
+
+
+def test_upload_dir_is_removed_when_job_fails():
+    client = TestClient(
+        create_app(service_factory=service_factory(error=InvalidPathError("boom")))
+    )
+    uploaded = client.post(
+        "/api/upload", files={"file": ("c.mp4", b"data", "video/mp4")}
+    ).json()
+    response = client.post(
+        "/api/jobs",
+        json={"source": uploaded["path"], "mode": "transcript"},
+    )
+    wait_for_job(client, response.json()["job_id"])
+
+    assert not Path(uploaded["path"]).parent.exists()
+
+
+def test_job_store_prunes_oldest_beyond_limit():
+    from src.web.app import JobStore
+
+    store = JobStore(max_jobs=3)
+    ids = [store.create().id for _ in range(4)]
+
+    assert store.get(ids[0]) is None
+    assert store.get(ids[1]) is not None
+    assert store.get(ids[3]) is not None
+
+
+def test_executor_is_shut_down_with_the_app():
+    app = create_app()
+    with TestClient(app) as client:
+        assert client.get("/api/health").status_code == 200
+
+    with pytest.raises(RuntimeError):
+        app.state.executor.submit(lambda: None)
