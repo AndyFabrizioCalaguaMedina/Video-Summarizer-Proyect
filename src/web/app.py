@@ -90,7 +90,16 @@ class JobStore:
         }
 
 
+def _load_dotenv() -> None:
+    try:
+        from dotenv import load_dotenv
+    except ImportError:
+        return
+    load_dotenv()
+
+
 def default_service_factory(source, mode, output_format, progress):
+    _load_dotenv()
     config = ProviderConfig.from_env()
     ingestor = create_ingestor(source, ffprobe_path=config.ffprobe_path)
     provider_factory = lambda: ProviderFactory.create(mode, config)

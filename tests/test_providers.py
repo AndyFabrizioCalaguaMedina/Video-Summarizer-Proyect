@@ -89,7 +89,7 @@ def test_config_from_env_defaults():
     config = ProviderConfig.from_env({})
     assert config.gemini_api_key is None
     assert config.text_llm == "gemini"
-    assert config.gemini_model == "gemini-2.5-flash"
+    assert config.gemini_model == "gemini-3.5-flash-lite"
     assert config.whisper_model == "base"
     assert config.ffprobe_path == "ffprobe"
 
@@ -220,7 +220,7 @@ def test_multimodal_provider_maps_response_and_deletes_upload(tmp_path):
     assert result.conclusions == ("A", "B", "C")
     assert client.files.uploaded.endswith("clip.mp4")
     assert client.files.deleted == ["files/1"]
-    assert client.models.calls[0]["model"] == "gemini-2.5-flash"
+    assert client.models.calls[0]["model"] == "gemini-3.5-flash-lite"
 
 
 def test_multimodal_provider_invalid_json_raises_provider_error(tmp_path):

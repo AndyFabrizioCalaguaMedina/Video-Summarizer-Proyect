@@ -4,8 +4,9 @@
 # Local file / YouTube ingestion
 yt-dlp>=2024.12.13
 
-# Transcript mode
+# Transcript mode (pin av<17 for faster-whisper compatibility with av.open metadata_errors)
 faster-whisper>=1.1.0
+av>=11,<17
 
 # Multimodal mode and default text LLM (official Google SDK)
 google-genai>=1.0.0

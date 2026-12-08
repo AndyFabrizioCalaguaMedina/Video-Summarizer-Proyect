@@ -93,7 +93,7 @@ class ProviderConfig:
     gemini_api_key: str | None = None
     deepseek_api_key: str | None = None
     text_llm: str = "gemini"
-    gemini_model: str = "gemini-2.5-flash"
+    gemini_model: str = "gemini-3.5-flash-lite"
     whisper_model: str = "base"
     ffprobe_path: str = "ffprobe"
     transcript_chunk_chars: int = 12000
@@ -108,7 +108,7 @@ class ProviderConfig:
             gemini_api_key=gemini_key,
             deepseek_api_key=deepseek_key,
             text_llm=(values.get("TEXT_LLM_PROVIDER") or "gemini").strip().lower(),
-            gemini_model=(values.get("GEMINI_MODEL") or "gemini-2.5-flash").strip(),
+            gemini_model=(values.get("GEMINI_MODEL") or "gemini-3.5-flash-lite").strip(),
             whisper_model=(values.get("WHISPER_MODEL") or "base").strip(),
             ffprobe_path=(values.get("FFPROBE_PATH") or "ffprobe").strip(),
             transcript_chunk_chars=_int_env(values, "TRANSCRIPT_CHUNK_CHARS", 12000),

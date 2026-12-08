@@ -181,3 +181,14 @@ def test_executor_is_shut_down_with_the_app():
 
     with pytest.raises(RuntimeError):
         app.state.executor.submit(lambda: None)
+
+
+def test_default_service_factory_loads_dotenv(monkeypatch):
+    from src.web import app as web_app
+
+    called = []
+    monkeypatch.setattr(web_app, "_load_dotenv", lambda: called.append(True))
+
+    web_app.default_service_factory("video.mp4", "transcript", "markdown", None)
+
+    assert called == [True]
