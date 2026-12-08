@@ -22,6 +22,9 @@ Branch: `feature/video-summarizer-cli` (repo currently has no commits). Delivery
 - **S15 — Local web app.** A FastAPI app serves an intuitive single-page UI and a job API: `GET /`, `POST /api/jobs`, `GET /api/jobs/{id}`, `POST /api/upload`, `GET /api/health`. Long jobs run in a background executor and expose `queued`/`running`/`done`/`error`, a human-readable stage, the rendered output, and the error message. Uploads are streamed to disk in chunks, never buffered whole in memory, so multi-gigabyte videos do not exhaust RAM. The temporary upload directory is removed when its job finishes, on success and on failure. The job store keeps at most `max_jobs` (default 100) entries, evicting finished jobs first, and the executor shuts down with the app.
 - **S16 — Progress reporting.** The pipeline and providers accept a progress callback and emit stages (`Ingesting`, `Transcribing`, `Summarizing chunk i/n`, `Combining partial summaries`, `Formatting output`). The web job store exposes the latest stage.
 - **S17 — Web dependencies and docs.** `requirements.txt` adds `fastapi`, `uvicorn`, and `python-multipart`; `requirements-dev.txt` adds `httpx` for `TestClient`. `README.md` documents how to run the web app.
+- **S18 — Q&A evidence per job.** Every completed job keeps the evidence needed to answer questions: the timestamped transcript for `transcript` jobs, and the partial segment summaries plus the final summary for `multimodal` jobs. A job that ends in `error` keeps no evidence. Evidence lives in memory with its job and is dropped with it.
+- **S19 — Question answering.** `POST /api/jobs/{job_id}/ask` with `{"question": "..."}` returns `{"answer": str, "citations": [{"time": "MM:SS", "quote": str}], "grounding": "transcript" | "summary", "found": bool}`. Unknown job returns `404`; a job whose status is not `done` returns `409`; an empty or whitespace-only question returns `400`. Answers are grounded only in the job's evidence: the relevant excerpts are selected by keyword overlap over the timestamped chunks, with no new dependency, and the model is instructed to answer only from those excerpts. When the excerpts do not contain the answer, `found` is `false` and the answer says so instead of inventing content. `grounding` reports which evidence was used, so the user knows a multimodal answer comes from segment summaries and not from the raw video.
+- **S20 — Minimal question UI.** The single page gains, under a finished result, one question field and the list of answers with their timestamp citations. No new framework, no build step, and no other change to the page.
 
 ## Tasks
 
@@ -39,6 +42,10 @@ Branch: `feature/video-summarizer-cli` (repo currently has no commits). Delivery
 | T10 | S15, S16 | inline | done | `tests/test_web.py` (7), `tests/test_pipeline.py` progress tests |
 | T11 | S17 | inline | done | `requirements*.txt`, `.env.example`, `README.md` |
 | T12 | S12-S17 | inline | done | `pytest`: 73 passed; compileall exit 0; app import OK |
+| T13 | S18 | delegated (antigravity) | pending | evidence kept per job |
+| T14 | S19 | delegated (antigravity) | pending | ask endpoint + retrieval tests |
+| T15 | S20 | delegated (antigravity) | pending | minimal question UI |
+| T16 | S18-S20 | delegated (antigravity) | pending | full pytest green + manual smoke |
 
 ## Log
 
@@ -115,3 +122,13 @@ Fixed in `src/web/app.py`: streamed uploads with `shutil.copyfileobj` in 1 MB ch
 Tests added first and observed RED (5 failures) in `tests/test_web.py`: streaming (asserted by patching `UploadFile.read` to raise), upload cleanup on success and on failure, job pruning, and executor shutdown. After the fix: `pytest` 78 passed.
 
 Also corrected S12, which claimed duration came from downloader metadata while the implementation always uses `ffprobe`, and extended S15 with the upload, cleanup, pruning and shutdown rules.
+
+### L12 - Q&A over the video (2026-12-08)
+
+User asked for the app to answer questions about specific topics in the video, then asked to delegate that work to antigravity through herdr, with tests, functional behavior, and a minimal easy-to-understand web page.
+
+Context before delegating: antigravity had already installed ffmpeg, created a real test video, run CLI and web end to end in both modes, and committed `614af43` (dotenv in the web app, `av>=11,<17` pinned for faster-whisper, default Gemini model updated). Suite at 79 passed, tree clean.
+
+New specs S18-S20 and tasks T13-T16. Route: delegated to the `antigravity` terminal in herdr (t6), because the user explicitly asked for that handoff; the parent keeps the feature document, verification, and git commits.
+
+Design constraints recorded in the specs: evidence per job, keyword retrieval over timestamped chunks with no new dependency, `found: false` instead of invented answers, explicit `grounding` field, and a minimal UI addition.
