@@ -56,7 +56,7 @@ npm test
 
 ## Video Summarizer (Python)
 
-A Python CLI and local web app that summarize a video in `transcript` (faster-whisper + text LLM) or `multimodal` (google-genai) mode. Sources: a local video file or any `yt-dlp`-supported URL (YouTube, Twitter/X, and others). Videos longer than one hour are handled with chunked map-reduce (transcript) or time segmentation (multimodal).
+A Python CLI and local web app that summarizes a video in `transcript` (faster-whisper + text LLM) or `multimodal` (google-genai) mode. Sources: a local video file or any `yt-dlp`-supported URL (YouTube, Twitter/X, and others). Videos longer than one hour are handled with chunked map-reduce (transcript) or time segmentation (multimodal). After a summary, the web app also answers questions about the video.
 
 ### Setup
 
@@ -86,9 +86,13 @@ Long-video tuning lives in `.env`: `TRANSCRIPT_CHUNK_CHARS` (default `12000`) an
 .venv\Scripts\python.exe -m src.web.app
 ```
 
-Open <http://127.0.0.1:8000>, paste a URL or upload a file, choose mode and format, and download the Markdown or JSON result. Jobs run in the background and report their current stage.
+Open <http://127.0.0.1:8000>, paste a link or upload a file, choose mode and format, and download the result. Jobs run in the background and report their current stage. A Markdown result is rendered as a readable report; a JSON result is shown as raw text.
 
-API: `GET /api/health`, `POST /api/jobs`, `GET /api/jobs/{id}`, `POST /api/upload`.
+Once a job finishes, the same page answers questions about that video. Answers come only from the job's own evidence: the timestamped transcript in `transcript` mode, or the segment summaries in `multimodal` mode. The response reports which of the two was used, so a multimodal answer is understood as coming from the summaries rather than the raw frames. When the evidence does not contain the answer, the answer says so instead of inventing content.
+
+API: `GET /api/health`, `POST /api/jobs`, `GET /api/jobs/{id}`, `POST /api/jobs/{id}/ask`, `POST /api/upload`.
+
+`POST /api/jobs/{id}/ask` takes `{"question": "..."}` and returns `{"answer", "citations": [{"time", "quote"}], "grounding": "transcript" | "summary", "found": bool}`. An unknown job returns `404`, a job that has not finished returns `409`, an empty question returns `400`, and a provider failure returns `502`. `GET /api/jobs/{id}` keeps `output` as the untouched text and adds `output_html`, which is the rendered report for Markdown output and `null` for JSON.
 
 ### Python tests
 
