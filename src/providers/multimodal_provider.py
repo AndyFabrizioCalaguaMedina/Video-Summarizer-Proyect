@@ -85,6 +85,8 @@ class MultimodalProvider(SummarizerProvider):
     def _wait_until_active(client, uploaded, attempts: int = 30, delay: float = 2.0):
         state = getattr(uploaded, "state", None)
         name = getattr(state, "name", state)
+        if name == "FAILED":
+            raise ProviderError("Uploaded media processing failed.")
         if name != "PROCESSING":
             return
         import time
@@ -94,6 +96,8 @@ class MultimodalProvider(SummarizerProvider):
             uploaded = client.files.get(name=uploaded.name)
             state = getattr(uploaded, "state", None)
             name = getattr(state, "name", state)
+            if name == "FAILED":
+                raise ProviderError("Uploaded media processing failed.")
             if name != "PROCESSING":
                 return
         raise ProviderError("Uploaded media did not finish processing in time.")

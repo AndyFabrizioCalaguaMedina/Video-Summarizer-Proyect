@@ -227,3 +227,22 @@ def test_multimodal_provider_invalid_json_raises_provider_error(tmp_path):
     provider = MultimodalProvider(ProviderConfig(gemini_api_key="key"), client=client)
     with pytest.raises(ProviderError):
         provider.summarize(make_asset(tmp_path))
+
+
+def test_multimodal_provider_failed_upload_state_raises_provider_error(tmp_path):
+    class FailedFiles(FakeFiles):
+        def upload(self, file):
+            self.uploaded = file
+            return type(
+                "FailedUploaded",
+                (),
+                {"name": "files/failed", "state": type("State", (), {"name": "FAILED"})()},
+            )()
+
+    client = FakeClient(valid_payload())
+    client.files = FailedFiles()
+    provider = MultimodalProvider(ProviderConfig(gemini_api_key="key"), client=client)
+
+    with pytest.raises(ProviderError, match="failed"):
+        provider.summarize(make_asset(tmp_path))
+    assert client.files.deleted == ["files/failed"]

@@ -1,7 +1,12 @@
 import pytest
 
 from src.cli import main as cli_main
-from src.summarizer.errors import InvalidPathError, ProviderError
+from src.summarizer.errors import (
+    BrokenUrlError,
+    InvalidPathError,
+    NoAudioStreamError,
+    ProviderError,
+)
 
 
 class FakeService:
@@ -63,8 +68,31 @@ def test_main_domain_error_returns_nonzero_without_traceback(monkeypatch, capsys
     code = cli_main.main(["x.mp4"])
 
     captured = capsys.readouterr()
-    assert code != 0
+    assert code == 2
     assert "error: File not found: x.mp4" in captured.err
+    assert "Traceback" not in captured.err
+
+
+@pytest.mark.parametrize(
+    ("error", "expected_code"),
+    [
+        (InvalidPathError("File not found: x.mp4"), 2),
+        (BrokenUrlError("Could not download URL"), 3),
+        (NoAudioStreamError("No audio stream"), 4),
+        (ProviderError("GEMINI_API_KEY is not set"), 5),
+    ],
+)
+def test_main_maps_domain_errors_to_distinct_exit_codes(
+    monkeypatch, capsys, error, expected_code
+):
+    service = FakeService(error=error)
+    monkeypatch.setattr(cli_main, "build_service", lambda args: service)
+
+    code = cli_main.main(["video.mp4"])
+
+    captured = capsys.readouterr()
+    assert code == expected_code
+    assert f"error: {error}" in captured.err
     assert "Traceback" not in captured.err
 
 
@@ -74,8 +102,23 @@ def test_main_provider_error_returns_nonzero(monkeypatch, capsys):
 
     code = cli_main.main(["video.mp4", "--mode", "multimodal"])
 
-    assert code != 0
+    assert code == 5
     assert "GEMINI_API_KEY is not set" in capsys.readouterr().err
+
+
+def test_main_validates_missing_path_before_provider_credentials(monkeypatch, capsys, tmp_path):
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
+    monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
+    monkeypatch.setattr(cli_main, "_load_dotenv", lambda: None)
+
+    missing = tmp_path / "does-not-exist.mp4"
+    code = cli_main.main([str(missing)])
+
+    captured = capsys.readouterr()
+    assert code == 2
+    assert "File not found" in captured.err
+    assert "Traceback" not in captured.err
 
 
 def test_parser_rejects_unknown_mode():

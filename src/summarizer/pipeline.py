@@ -21,7 +21,8 @@ class VideoSummarizerService:
                 raise NoAudioStreamError(
                     f"No audio stream detected in {asset.path.name}; transcript mode requires audio."
                 )
-            result = self._provider.summarize(asset)
+            provider = self._provider() if callable(self._provider) else self._provider
+            result = provider.summarize(asset)
             return self._formatter.format(result)
         finally:
             self._cleanup(asset.temp_files)

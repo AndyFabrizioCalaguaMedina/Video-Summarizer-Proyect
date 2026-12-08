@@ -8,7 +8,7 @@ from pathlib import Path
 from src.summarizer.errors import BrokenUrlError
 
 from .base import MediaAsset, MediaIngestor
-from .local import VIDEO_EXTENSIONS
+from .local import VIDEO_EXTENSIONS, probe_media
 
 YOUTUBE_URL_RE = re.compile(
     r"^https?://(?:www\.|m\.)?(?:youtube\.com|youtu\.be)/", re.IGNORECASE
@@ -72,8 +72,10 @@ def download_with_yt_dlp(url: str, outdir: Path) -> Path:
 class YouTubeIngestor(MediaIngestor):
     """Download a YouTube URL into a temporary directory."""
 
-    def __init__(self, downloader=None):
+    def __init__(self, downloader=None, ffprobe_path: str = "ffprobe", runner=None):
         self._downloader = downloader or download_with_yt_dlp
+        self._ffprobe_path = ffprobe_path
+        self._runner = runner
 
     def ingest(self, source: str) -> MediaAsset:
         source = source.strip()
@@ -97,11 +99,23 @@ class YouTubeIngestor(MediaIngestor):
             shutil.rmtree(workdir, ignore_errors=True)
             raise BrokenUrlError(f"Could not download {source}")
 
+        resolved = path.resolve()
+        try:
+            duration_sec, has_audio = probe_media(
+                resolved,
+                source,
+                ffprobe_path=self._ffprobe_path,
+                runner=self._runner,
+            )
+        except Exception:
+            shutil.rmtree(workdir, ignore_errors=True)
+            raise
+
         return MediaAsset(
-            path=path.resolve(),
+            path=resolved,
             source_type="youtube",
-            duration_sec=None,
-            has_audio=True,
+            duration_sec=duration_sec,
+            has_audio=has_audio,
             temp_files=(workdir,),
             original_source=source,
         )

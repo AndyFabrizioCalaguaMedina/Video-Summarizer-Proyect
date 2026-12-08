@@ -61,10 +61,10 @@ def build_service(args: argparse.Namespace) -> VideoSummarizerService:
         text_llm=args.text_llm,
         whisper_model=args.whisper_model,
     )
-    provider = ProviderFactory.create(args.mode, config)
     ingestor = create_ingestor(args.source, ffprobe_path=config.ffprobe_path)
+    provider_factory = lambda: ProviderFactory.create(args.mode, config)
     formatter = JsonFormatter() if args.output_format == "json" else MarkdownFormatter()
-    return VideoSummarizerService(ingestor, provider, formatter)
+    return VideoSummarizerService(ingestor, provider_factory, formatter)
 
 
 def main(argv=None) -> int:
@@ -75,7 +75,7 @@ def main(argv=None) -> int:
         output = service.run(args.source, mode=args.mode)
     except AppError as exc:
         print(f"error: {exc}", file=sys.stderr)
-        return 2
+        return exc.exit_code
     except KeyboardInterrupt:
         return 130
 

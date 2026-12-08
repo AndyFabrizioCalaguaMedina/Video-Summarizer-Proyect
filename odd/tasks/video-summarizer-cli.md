@@ -68,3 +68,7 @@ Evidence:
 ### L6 — Docs and memory (2026-12-08)
 
 Added the Python usage section to `README.md`. Mirrored this document to Engram under `odd/video-summarizer-cli/tasks` and saved the implementation summary under `video-impl-v1`.
+
+### L7 — Work-unit commit (2026-12-08)
+
+Committed the feature on `feature/video-summarizer-cli` as `01a15bf` (`feat: add Python video summarizer CLI`). The pre-existing Node.js files and `README.md` stayed outside the commit because the repository has no baseline commit and they are unrelated untracked work; the README change remains in the working tree.

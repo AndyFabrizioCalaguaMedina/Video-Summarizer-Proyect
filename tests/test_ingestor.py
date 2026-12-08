@@ -126,10 +126,29 @@ def test_youtube_success_returns_asset_with_temp_files():
         path.write_bytes(b"video")
         return path
 
-    asset = YouTubeIngestor(downloader=downloader).ingest("https://youtu.be/abc")
+    runner = lambda command: FakeCompleted(stdout=probe_payload(has_audio=True, duration="42.0"))
+    asset = YouTubeIngestor(downloader=downloader, runner=runner).ingest(
+        "https://youtu.be/abc"
+    )
 
     assert asset.source_type == "youtube"
     assert asset.has_audio is True
+    assert asset.duration_sec == 42.0
     assert asset.path.exists()
     assert asset.temp_files
     assert Path(asset.temp_files[0]).exists()
+
+
+def test_youtube_without_audio_sets_flag():
+    def downloader(url, outdir):
+        path = Path(outdir) / "silent.mp4"
+        path.write_bytes(b"video")
+        return path
+
+    runner = lambda command: FakeCompleted(stdout=probe_payload(has_audio=False, duration="10.0"))
+    asset = YouTubeIngestor(downloader=downloader, runner=runner).ingest(
+        "https://youtu.be/abc"
+    )
+
+    assert asset.has_audio is False
+    assert asset.duration_sec == 10.0
