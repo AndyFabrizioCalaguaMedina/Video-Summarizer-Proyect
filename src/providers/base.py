@@ -3,8 +3,10 @@
 import json
 import os
 import re
+import tempfile
 from abc import ABC, abstractmethod
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
+from pathlib import Path
 
 from src.ingestor.base import MediaAsset
 from src.summarizer.errors import ProviderError
@@ -76,6 +78,11 @@ def _normalize_whisper_language(value: str | None) -> str | None:
     return cleaned
 
 
+def default_cache_dir() -> str:
+    """Return the default transcript cache directory inside the system temp dir."""
+    return str(Path(tempfile.gettempdir()) / "video-summarizer-cache")
+
+
 @dataclass(frozen=True)
 class TimestampEntry:
     time: str
@@ -111,12 +118,14 @@ class ProviderConfig:
     multimodal_segment_seconds: int = 1800
     transcribe_chunk_seconds: int = 600
     qa_full_context_chars: int = 400000
+    cache_dir: str = field(default_factory=lambda: default_cache_dir())
 
     @classmethod
     def from_env(cls, env=None) -> "ProviderConfig":
         values = os.environ if env is None else env
         gemini_key = values.get("GEMINI_API_KEY") or values.get("GOOGLE_API_KEY") or None
         deepseek_key = values.get("DEEPSEEK_API_KEY") or None
+        raw_cache_dir = (values.get("VIDEO_CACHE_DIR") or "").strip()
         return cls(
             gemini_api_key=gemini_key,
             deepseek_api_key=deepseek_key,
@@ -132,6 +141,7 @@ class ProviderConfig:
             ),
             transcribe_chunk_seconds=_int_env(values, "TRANSCRIBE_CHUNK_SECONDS", 600),
             qa_full_context_chars=_int_env(values, "QA_FULL_CONTEXT_CHARS", 400000),
+            cache_dir=raw_cache_dir or default_cache_dir(),
         )
 
     def with_overrides(self, **overrides) -> "ProviderConfig":

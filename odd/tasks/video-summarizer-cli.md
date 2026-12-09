@@ -69,8 +69,8 @@ Branch: `feature/video-summarizer-cli` (repo currently has no commits). Delivery
 | T27 | S28 | delegated (antigravity) | done | `pytest` 130 passed; real 630s `tenmin.wav` slice: 2 chunks, 82 segs, last 622.0s in 24.39s; `demo.mp4` CLI exit 0 (12s) |
 | T28 | S29 | delegated (antigravity) | done | `QA_INSTRUCTIONS` strict + reasoned modes with `Inference:`/`Inferencia:` label |
 | T29 | S29 | delegated (antigravity) | done | `pytest` 133 passed; live probe `probe_s29.py` passed 3/3 (3.91s, 2.52s, 2.44s) |
-| T30 | S30 | delegated (antigravity) | pending | transcript cache keyed by content sample |
-| T31 | S30 | delegated (antigravity) | pending | suite green + real cache-hit run on demo.mp4 |
+| T30 | S30 | delegated (antigravity) | done | `src/providers/cache.py`, `VIDEO_CACHE_DIR` default in system temp, atomic write, `Using cached transcript` |
+| T31 | S30 | delegated (antigravity) | done | `pytest` 140 passed; live `demo.mp4`: run1 10.81s (`Transcribing with Gemini`) vs run2 2.80s (`Using cached transcript`, 0 transcriber calls, identical transcript/chunks) |
 
 ## Log
 

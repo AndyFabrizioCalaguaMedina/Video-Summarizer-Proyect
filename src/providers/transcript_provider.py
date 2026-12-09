@@ -16,6 +16,7 @@ from .base import (
     format_mmss,
     parse_summary_payload,
 )
+from .cache import TranscriptCache, compute_content_key
 from .chunking import chunk_segments
 from .qa import EvidenceChunk, JobEvidence
 from .segmentation import extract_audio, split_audio
@@ -104,16 +105,44 @@ class TranscriptProvider(SummarizerProvider):
                 f"No audio stream detected in {asset.path.name}; transcript mode requires audio."
             )
 
-        transcriber = self._transcriber or self._default_transcriber
-        try:
-            segments = list(transcriber(str(asset.path)) or [])
-        except ProviderError:
-            raise
-        except Exception as exc:
-            raise ProviderError(f"Transcription failed: {exc}") from exc
+        cache = TranscriptCache(self._config.cache_dir) if self._config.cache_dir else None
+        cache_key = None
+        segments = None
+        if cache is not None:
+            try:
+                cache_key = compute_content_key(asset.path)
+                segments = cache.load(cache_key)
+            except OSError:
+                cache_key = None
+                segments = None
 
-        if not segments:
-            raise ProviderError("No speech was detected in the audio track.")
+        if segments is not None:
+            self._report("Using cached transcript")
+        else:
+            transcriber = self._transcriber or self._default_transcriber
+            try:
+                segments = list(transcriber(str(asset.path)) or [])
+            except ProviderError:
+                raise
+            except Exception as exc:
+                raise ProviderError(f"Transcription failed: {exc}") from exc
+
+            if not segments:
+                raise ProviderError("No speech was detected in the audio track.")
+
+            if cache is not None and cache_key is not None:
+                normalized_for_cache = [
+                    {
+                        "start": max(
+                            0.0, float(self._segment_value(seg, "start", 0.0) or 0.0)
+                        ),
+                        "text": str(self._segment_value(seg, "text", "")).strip(),
+                    }
+                    for seg in segments
+                    if str(self._segment_value(seg, "text", "")).strip()
+                ]
+                if normalized_for_cache:
+                    cache.save(cache_key, normalized_for_cache)
 
         chunks = chunk_segments(
             segments, max_chars=self._config.transcript_chunk_chars
