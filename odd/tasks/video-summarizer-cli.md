@@ -32,6 +32,7 @@ Branch: `feature/video-summarizer-cli` (repo currently has no commits). Delivery
 - **S25 — Questions read the whole transcript.** `JobEvidence` gains the complete timestamped transcript. When it is present and within `QA_FULL_CONTEXT_CHARS` (default 400000), `QuestionAnswerer` answers from the entire transcript in a single call, with no keyword retrieval and no keyword expansion, because one hour of speech is about twelve thousand tokens and a multi-hour video still fits comfortably. Over that budget it falls back to the existing retrieval path. The answer prompt requires the answer to be written in the same language as the question and requires citations as `MM:SS` taken from the transcript. The response shape is unchanged, and an off-topic question still returns `found: false` with no citations.
 - **S26 — Multimodal jobs keep a transcript too.** The segment prompt and its response schema gain a `transcript` field holding the spoken text of that segment, so a multimodal job can answer specific questions instead of only repeating its summary. The segment transcripts are shifted by their time offset and concatenated into the job's full transcript. This adds no extra API call, because the text comes back in the same segment response.
 - **S27 — Readable controls and visible progress.** The page stops declaring `color-scheme: light dark`, which made the browser paint light text inside the forced white fields. Text inputs, selects, and textareas set an explicit dark `color`, a white `background`, and a readable placeholder colour. The status line shows the elapsed seconds next to the current stage, so a long transcription is visibly moving.
+- **S28 — Chunked audio transcription.** Gemini transcription is split by time so the output token budget of a single call never truncates a long recording. When the extracted audio is longer than `TRANSCRIBE_CHUNK_SECONDS` (default 600), the audio is cut into consecutive chunks with ffmpeg, each chunk is uploaded and transcribed on its own, each returned `start` is offset by that chunk's start time, and the chunk transcripts are concatenated in order. Progress reports `Transcribing part N/M with Gemini`. A recording shorter than one chunk keeps the single-call path. Every uploaded file is deleted after its own chunk and the temporary directory is always removed. A failure in any chunk fails the job with the existing `ProviderError` taxonomy, and the resulting segments are identical in shape to the single-call path, so the full transcript and the evidence chunks are built the same way.
 
 ## Tasks
 
@@ -57,11 +58,13 @@ Branch: `feature/video-summarizer-cli` (repo currently has no commits). Delivery
 | T18 | S22 | delegated (antigravity) | done | `whisper_language`, `--whisper-language`, progress stage; probe 10/10 (`bd5d8e4`) |
 | T19 | S23 | delegated (antigravity) | done | `_expand_keywords` + retry; probe 19/19 (`bd5d8e4`) |
 | T20 | S22-S23 | delegated (antigravity) | done | 115 passed; real run 10/10 with Spanish questions over an English transcript |
-| T21 | S25 | delegated (antigravity) | pending | full transcript in the question context |
-| T22 | S26 | delegated (antigravity) | pending | transcript from multimodal segments |
-| T23 | S27 | delegated (antigravity) | pending | readable controls and elapsed time |
-| T24 | S24 | delegated (antigravity) | pending | Gemini transcription as the default engine |
-| T25 | S24-S27 | delegated (antigravity) | pending | suite green + probes + real rerun |
+| T21 | S25 | delegated (antigravity) | done | b468b69; real 20s run answered in Spanish with citations |
+| T22 | S26 | delegated (antigravity) | done | b468b69; fakes green |
+| T23 | S27 | delegated (antigravity) | done | b468b69; color-scheme removed, explicit colors |
+| T24 | S24 | delegated (antigravity) | done | b468b69; real 9.4s run on demo.mp4 |
+| T25 | S24-S27 | delegated (antigravity) | done | 125 passed; real 4/4 questions correct |
+| T26 | S28 | delegated (antigravity) | pending | chunked audio transcription with offset |
+| T27 | S28 | delegated (antigravity) | pending | suite green + real 10-minute unique-speech run |
 
 ## Log
 
@@ -212,3 +215,15 @@ The user chose Gemini for transcription and answering. Decisions recorded: Gemin
 Superseded: the previously drafted S24-S27 (accent folding, IDF, evidence windows, bounded parallel map-reduce) were never implemented and are replaced by the four specs above. Deleting that planned complexity is the point of the pivot, not a loss.
 
 Known limitation accepted with the decision: Gemini transcription is a paid API call and needs a network connection. The `whisper` engine stays selectable as the offline escape hatch.
+
+### L19 — The Gemini pivot works, but one long audio is truncated (2026-12-08)
+
+Verified the pivot with real calls, no fakes, on the 20 second `demo.mp4`: transcription plus summary took **9.4 seconds** and produced a correct timestamped transcript, and four questions behaved correctly. Two Spanish questions over an English transcript answered in Spanish with exact citations, the meta question `que puedes sacar de resumen de esto` answered from the full transcript, and the off-topic sourdough question returned `found: false` with no citations. Latency per question was 1.6 to 2.6 seconds.
+
+That closes the three reported defects: the answers are grounded, the answer language follows the question, and the run is no longer slow.
+
+Then measured the case the user actually cares about, a long recording, and found a real remaining failure. A one hour audio was uploaded and transcribed in one call: it returned after 69.5 seconds with only 140 segments and a last timestamp of 6 seconds. The test is partly contaminated because the audio repeated the same 20 seconds, and the model collapsed the repetition, so it is not a clean measurement of truncation. It is still proof that a single transcription call does not scale to an hour of speech: the JSON response has to carry every segment, and the model output token budget bounds how much transcript can come back.
+
+A cleaner probe was prepared: ten minutes of unique spoken text generated locally with Windows SAPI, 78080 characters, written to `tenmin.wav`. That file is the acceptance input for S28 and T26.
+
+S28 and T26 fix it by chunking the extracted audio into ten minute parts and offsetting each part's timestamps, which bounds every call and keeps the transcript complete for multi-hour videos.
