@@ -126,17 +126,18 @@ _STOPWORDS = frozenset(
     }
 )
 
-QA_INSTRUCTIONS = """You answer a user's question about a video using ONLY the provided timestamped excerpts.
+QA_INSTRUCTIONS = """You answer a user's question about a video using ONLY the provided timestamped transcript or excerpts.
 Return only a JSON object with this exact shape:
 {
   "answer": "concise grounded answer",
-  "citations": [{"time": "MM:SS", "quote": "short verbatim quote from excerpts"}],
+  "citations": [{"time": "MM:SS", "quote": "short verbatim quote from the transcript"}],
   "found": true
 }
 Rules:
-- Answer ONLY from the provided excerpts. Never invent or infer facts not explicitly present.
-- If the excerpts do not contain enough information to answer the question, set "found": false, "citations": [], and clearly state in "answer" that the video evidence does not contain that information.
-- Timestamps must use MM:SS from the provided excerpts.
+- Answer ONLY from the provided transcript or excerpts. Never invent or infer facts not explicitly present.
+- Write "answer" strictly in the same language as the user's question (never mix languages).
+- When found is true, include citations with timestamps in MM:SS format taken directly from the transcript.
+- If the provided text does not contain enough information to answer the question, set "found": false, "citations": [], and clearly state in "answer" (in the same language as the question) that the video does not contain that information.
 - Return raw JSON only, no markdown fences, no extra keys."""
 
 EXPANSION_INSTRUCTIONS = """Given a user's question and a short sample of a video transcript, produce search keywords in the SAME language as the transcript sample (including direct translations and synonyms of the question's key concepts) so lexical search can find relevant excerpts.
@@ -162,6 +163,7 @@ class EvidenceChunk:
 class JobEvidence:
     grounding: GroundingKind
     chunks: tuple[EvidenceChunk, ...]
+    full_transcript: str = ""
 
 
 @dataclass(frozen=True)
@@ -286,8 +288,19 @@ class QuestionAnswerer:
         if not clean_question:
             raise ValueError("Question must not be empty.")
 
-        excerpts = retrieve_excerpts(clean_question, evidence.chunks, top_k=self._top_k)
         llm = self._llm or self._default_llm
+        full_text = (evidence.full_transcript or "").strip()
+        if full_text and len(full_text) <= self._config.qa_full_context_chars:
+            prompt = self._build_full_context_prompt(clean_question, full_text)
+            try:
+                raw = llm(prompt)
+            except ProviderError:
+                raise
+            except Exception as exc:
+                raise ProviderError(f"Q&A LLM request failed: {exc}") from exc
+            return parse_answer_payload(raw, grounding=evidence.grounding)
+
+        excerpts = retrieve_excerpts(clean_question, evidence.chunks, top_k=self._top_k)
 
         if not excerpts and evidence.chunks:
             keywords = self._expand_keywords(llm, clean_question, evidence.chunks)
@@ -313,6 +326,14 @@ class QuestionAnswerer:
             raise ProviderError(f"Q&A LLM request failed: {exc}") from exc
 
         return parse_answer_payload(raw, grounding=evidence.grounding)
+
+    @staticmethod
+    def _build_full_context_prompt(question: str, full_transcript: str) -> str:
+        return (
+            f"{QA_INSTRUCTIONS}\n\n"
+            f"Transcript:\n{full_transcript}\n\n"
+            f"Question:\n{question}\n"
+        )
 
     def _expand_keywords(
         self, llm, question: str, chunks: Sequence[EvidenceChunk]

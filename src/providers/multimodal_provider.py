@@ -1,6 +1,7 @@
 """Multimodal mode: google-genai Files API upload plus structured output."""
 
 import json
+import re
 import shutil
 import tempfile
 from pathlib import Path
@@ -12,27 +13,32 @@ from .base import (
     ProviderConfig,
     SummarizerProvider,
     SummaryResult,
+    format_mmss,
     parse_summary_payload,
     shift_time,
 )
 from .qa import EvidenceChunk, JobEvidence
 from .segmentation import split_video
 
+_INLINE_TS_RE = re.compile(r"\[(\d{1,3}:\d{2}(?::\d{2})?)\]")
+
 PROMPT = """Analyze the attached video and return only a JSON object with this exact shape:
 {
   "executive_summary": "one paragraph",
   "timestamps": [{"time": "MM:SS", "description": "what happens"}],
-  "conclusions": ["first", "second", "third"]
+  "conclusions": ["first", "second", "third"],
+  "transcript": "[00:00] verbatim spoken text with MM:SS timestamps"
 }
-Rules: exactly 3 conclusions; timestamps use MM:SS; no markdown fences; no extra keys."""
+Rules: exactly 3 conclusions; timestamps use MM:SS; include spoken transcript with MM:SS timestamps; no markdown fences; no extra keys."""
 
 SEGMENT_PROMPT = """Analyze this SEGMENT of a longer video and return only a JSON object with this exact shape:
 {
   "chunk_summary": "one paragraph for this segment",
   "timestamps": [{"time": "MM:SS", "description": "what happens"}],
-  "key_points": ["point 1", "point 2"]
+  "key_points": ["point 1", "point 2"],
+  "transcript": "[00:00] verbatim spoken text of this segment with MM:SS timestamps"
 }
-Rules: timestamps use MM:SS; no markdown fences; no extra keys."""
+Rules: timestamps use MM:SS; include spoken transcript with MM:SS timestamps; no markdown fences; no extra keys."""
 
 REDUCE_PROMPT = """Combine these segment summaries into a FINAL video summary.
 Return only a JSON object with this exact shape:
@@ -64,6 +70,7 @@ RESPONSE_SCHEMA = {
             "minItems": 3,
             "maxItems": 3,
         },
+        "transcript": {"type": "string"},
     },
     "required": ["executive_summary", "timestamps", "conclusions"],
 }
@@ -84,8 +91,9 @@ SEGMENT_SCHEMA = {
             },
         },
         "key_points": {"type": "array", "items": {"type": "string"}},
+        "transcript": {"type": "string"},
     },
-    "required": ["chunk_summary", "timestamps", "key_points"],
+    "required": ["chunk_summary", "timestamps", "key_points", "transcript"],
 }
 
 
@@ -118,8 +126,12 @@ class MultimodalProvider(SummarizerProvider):
                     "response_schema": RESPONSE_SCHEMA,
                 },
             )
-            result = parse_summary_payload(response.text or "")
-            self.last_evidence = self._build_summary_evidence(result)
+            raw_text = response.text or ""
+            result = parse_summary_payload(raw_text)
+            single_transcript = self._extract_optional_transcript(raw_text)
+            self.last_evidence = self._build_summary_evidence(
+                result, single_transcript=single_transcript
+            )
             return result
         except ProviderError:
             raise
@@ -164,10 +176,36 @@ class MultimodalProvider(SummarizerProvider):
             shutil.rmtree(workdir, ignore_errors=True)
 
     @staticmethod
+    def _extract_optional_transcript(raw: str) -> str:
+        try:
+            data = json.loads(raw)
+        except (TypeError, json.JSONDecodeError):
+            return ""
+        if not isinstance(data, dict):
+            return ""
+        value = data.get("transcript")
+        return value.strip() if isinstance(value, str) else ""
+
+    @staticmethod
+    def _shift_transcript(text: str, offset_seconds: float) -> str:
+        cleaned = (text or "").strip()
+        if not cleaned:
+            return ""
+        if _INLINE_TS_RE.search(cleaned):
+            return _INLINE_TS_RE.sub(
+                lambda m: f"[{shift_time(m.group(1), offset_seconds)}]",
+                cleaned,
+            )
+        return f"[{format_mmss(offset_seconds)}] {cleaned}"
+
+    @staticmethod
     def _build_summary_evidence(
-        result: SummaryResult, partials: list[dict] | None = None
+        result: SummaryResult,
+        partials: list[dict] | None = None,
+        single_transcript: str = "",
     ) -> JobEvidence:
         chunks: list[EvidenceChunk] = []
+        transcript_parts: list[str] = []
         for partial in partials or []:
             partial_timestamps = partial.get("timestamps") or []
             base_time = (
@@ -189,6 +227,14 @@ class MultimodalProvider(SummarizerProvider):
                             text=str(ts["description"]).strip(),
                         )
                     )
+            seg_transcript = (partial.get("transcript") or "").strip()
+            if seg_transcript:
+                transcript_parts.append(seg_transcript)
+                chunks.append(EvidenceChunk(time=base_time, text=seg_transcript))
+
+        if not transcript_parts and single_transcript.strip():
+            transcript_parts.append(single_transcript.strip())
+            chunks.append(EvidenceChunk(time="00:00", text=single_transcript.strip()))
 
         first_time = result.timestamps[0].time if result.timestamps else "00:00"
         chunks.append(EvidenceChunk(time=first_time, text=result.executive_summary))
@@ -197,7 +243,11 @@ class MultimodalProvider(SummarizerProvider):
         for conclusion in result.conclusions:
             chunks.append(EvidenceChunk(time=first_time, text=conclusion))
 
-        return JobEvidence(grounding="summary", chunks=tuple(chunks))
+        return JobEvidence(
+            grounding="summary",
+            chunks=tuple(chunks),
+            full_transcript="\n".join(transcript_parts),
+        )
 
     def _summarize_segment(self, client, path, offset_seconds, index):
         uploaded = None
@@ -227,9 +277,17 @@ class MultimodalProvider(SummarizerProvider):
                     pass
 
     def _reduce(self, client, partials):
+        reduce_input = [
+            {
+                "chunk_summary": p.get("chunk_summary", ""),
+                "key_points": p.get("key_points", []),
+                "timestamps": p.get("timestamps", []),
+            }
+            for p in partials
+        ]
         prompt = (
             f"{REDUCE_PROMPT}\n\n"
-            f"Partial summaries:\n{json.dumps(partials, ensure_ascii=False)}\n"
+            f"Partial summaries:\n{json.dumps(reduce_input, ensure_ascii=False)}\n"
         )
         try:
             response = client.models.generate_content(
@@ -279,10 +337,18 @@ class MultimodalProvider(SummarizerProvider):
                 }
             )
 
+        raw_transcript = data.get("transcript")
+        shifted_transcript = (
+            self._shift_transcript(raw_transcript, offset_seconds)
+            if isinstance(raw_transcript, str)
+            else ""
+        )
+
         return {
             "chunk_summary": summary.strip(),
             "key_points": [str(point).strip() for point in key_points],
             "timestamps": adjusted,
+            "transcript": shifted_transcript,
         }
 
     def _build_client(self):

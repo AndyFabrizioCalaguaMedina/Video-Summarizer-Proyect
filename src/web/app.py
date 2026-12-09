@@ -266,15 +266,16 @@ INDEX_HTML = """<!doctype html>
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Video Summarizer</title>
   <style>
-    :root { color-scheme: light dark; --accent: #2563eb; --bg: #0f172a; }
+    :root { --accent: #2563eb; --bg: #0f172a; }
     * { box-sizing: border-box; }
     body { margin: 0; font-family: system-ui, -apple-system, Segoe UI, sans-serif; background: #f8fafc; color: #0f172a; }
     main { max-width: 860px; margin: 0 auto; padding: 32px 20px 64px; }
     h1 { margin: 0 0 8px; font-size: 2rem; }
     p.sub { margin: 0 0 24px; color: #475569; }
     form { background: #fff; border: 1px solid #e2e8f0; border-radius: 14px; padding: 20px; display: grid; gap: 14px; }
-    label { font-weight: 600; font-size: 0.9rem; }
-    input[type=text], select { width: 100%; padding: 10px 12px; border: 1px solid #cbd5e1; border-radius: 8px; font-size: 1rem; background: #fff; }
+    label { font-weight: 600; font-size: 0.9rem; color: #0f172a; }
+    input[type=text], input[type=file], select, textarea { width: 100%; padding: 10px 12px; border: 1px solid #cbd5e1; border-radius: 8px; font-size: 1rem; color: #0f172a; background: #ffffff; }
+    input[type=text]::placeholder, textarea::placeholder { color: #64748b; opacity: 1; }
     .row { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
     button { padding: 11px 18px; border: 0; border-radius: 8px; background: var(--accent); color: #fff; font-size: 1rem; font-weight: 600; cursor: pointer; }
     button:disabled { opacity: 0.6; cursor: wait; }
@@ -356,13 +357,42 @@ INDEX_HTML = """<!doctype html>
     let currentOutput = '';
     let currentFormat = 'markdown';
     let currentJobId = null;
+    let currentStage = '';
+    let jobStartedAt = null;
+    let elapsedTimer = null;
     const qaForm = document.getElementById('qa-form');
     const qaQuestion = document.getElementById('qa-question');
     const qaSubmit = document.getElementById('qa-submit');
     const qaError = document.getElementById('qa-error');
     const qaAnswers = document.getElementById('qa-answers');
 
-    function setStatus(text) { statusEl.textContent = text; }
+    function renderActiveStatus() {
+      if (!currentStage) { statusEl.textContent = ''; return; }
+      const elapsed = jobStartedAt ? Math.max(0, Math.floor((Date.now() - jobStartedAt) / 1000)) : 0;
+      statusEl.textContent = `${currentStage} (${elapsed}s)`;
+    }
+    function startElapsedTimer(stage) {
+      currentStage = stage;
+      if (!jobStartedAt) jobStartedAt = Date.now();
+      renderActiveStatus();
+      if (!elapsedTimer) {
+        elapsedTimer = setInterval(renderActiveStatus, 1000);
+      }
+    }
+    function stopElapsedTimer(finalText) {
+      if (elapsedTimer) {
+        clearInterval(elapsedTimer);
+        elapsedTimer = null;
+      }
+      jobStartedAt = null;
+      currentStage = '';
+      statusEl.textContent = finalText || '';
+    }
+    function setStatus(text) {
+      if (!text) { stopElapsedTimer(''); return; }
+      currentStage = text;
+      renderActiveStatus();
+    }
     function showError(text) {
       errorEl.textContent = text;
       errorEl.style.display = 'block';
@@ -377,6 +407,7 @@ INDEX_HTML = """<!doctype html>
       clearError();
       resultCard.style.display = 'none';
       submit.disabled = true;
+      jobStartedAt = Date.now();
       const sourceInput = document.getElementById('source').value.trim();
       const fileInput = document.getElementById('file');
       const mode = document.getElementById('mode').value;
@@ -385,7 +416,7 @@ INDEX_HTML = """<!doctype html>
 
       try {
         if (fileInput.files.length > 0) {
-          setStatus('Uploading file...');
+          startElapsedTimer('Uploading file');
           const data = new FormData();
           data.append('file', fileInput.files[0]);
           const upload = await fetch('/api/upload', { method: 'POST', body: data });
@@ -394,7 +425,7 @@ INDEX_HTML = """<!doctype html>
         }
         if (!source) throw new Error('Provide a URL or choose a file.');
 
-        setStatus('Queued...');
+        startElapsedTimer('Queued');
         const response = await fetch('/api/jobs', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -405,7 +436,7 @@ INDEX_HTML = """<!doctype html>
         poll(job.job_id);
       } catch (error) {
         submit.disabled = false;
-        setStatus('');
+        stopElapsedTimer('');
         showError(error.message);
       }
     });
@@ -415,7 +446,6 @@ INDEX_HTML = """<!doctype html>
         const response = await fetch('/api/jobs/' + jobId);
         if (!response.ok) throw new Error(await response.text());
         const job = await response.json();
-        setStatus(job.stage + (job.status === 'running' ? '...' : ''));
         if (job.status === 'done') {
           currentJobId = job.job_id;
           currentOutput = job.output || '';
@@ -431,20 +461,22 @@ INDEX_HTML = """<!doctype html>
           qaAnswers.innerHTML = '';
           qaError.textContent = '';
           resultCard.style.display = 'block';
-          setStatus('Completed');
+          const totalSec = jobStartedAt ? Math.max(0, Math.floor((Date.now() - jobStartedAt) / 1000)) : 0;
+          stopElapsedTimer(`Completed (${totalSec}s)`);
           submit.disabled = false;
           return;
         }
         if (job.status === 'error') {
           showError(job.error || 'The job failed.');
-          setStatus('');
+          stopElapsedTimer('');
           submit.disabled = false;
           return;
         }
+        startElapsedTimer(job.stage);
         setTimeout(() => poll(jobId), 1500);
       } catch (error) {
         showError(error.message);
-        setStatus('');
+        stopElapsedTimer('');
         submit.disabled = false;
       }
     }

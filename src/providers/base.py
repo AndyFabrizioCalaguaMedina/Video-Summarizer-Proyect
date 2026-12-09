@@ -102,12 +102,14 @@ class ProviderConfig:
     gemini_api_key: str | None = None
     deepseek_api_key: str | None = None
     text_llm: str = "gemini"
+    transcriber: str = "gemini"
     gemini_model: str = "gemini-3.5-flash-lite"
     whisper_model: str = "base"
     whisper_language: str | None = None
     ffprobe_path: str = "ffprobe"
     transcript_chunk_chars: int = 12000
     multimodal_segment_seconds: int = 1800
+    qa_full_context_chars: int = 400000
 
     @classmethod
     def from_env(cls, env=None) -> "ProviderConfig":
@@ -118,6 +120,7 @@ class ProviderConfig:
             gemini_api_key=gemini_key,
             deepseek_api_key=deepseek_key,
             text_llm=(values.get("TEXT_LLM_PROVIDER") or "gemini").strip().lower(),
+            transcriber=(values.get("TRANSCRIBER") or "gemini").strip().lower(),
             gemini_model=(values.get("GEMINI_MODEL") or "gemini-3.5-flash-lite").strip(),
             whisper_model=(values.get("WHISPER_MODEL") or "base").strip(),
             whisper_language=_normalize_whisper_language(values.get("WHISPER_LANGUAGE")),
@@ -126,6 +129,7 @@ class ProviderConfig:
             multimodal_segment_seconds=_int_env(
                 values, "MULTIMODAL_SEGMENT_SECONDS", 1800
             ),
+            qa_full_context_chars=_int_env(values, "QA_FULL_CONTEXT_CHARS", 400000),
         )
 
     def with_overrides(self, **overrides) -> "ProviderConfig":
@@ -134,6 +138,8 @@ class ProviderConfig:
             clean["whisper_language"] = _normalize_whisper_language(
                 clean["whisper_language"]
             )
+        if "transcriber" in clean:
+            clean["transcriber"] = str(clean["transcriber"]).strip().lower()
         return replace(self, **clean)
 
 

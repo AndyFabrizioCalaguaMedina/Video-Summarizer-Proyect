@@ -367,3 +367,14 @@ def test_index_preserves_ids_accessibility_and_no_external_scripts():
     assert "<script src=" not in html.lower()
     assert "http://" not in html.lower().split("<script>")[0]
     assert "cdn" not in html.lower()
+
+
+def test_index_fixes_control_contrast_and_shows_elapsed_seconds():
+    client = TestClient(create_app())
+    html = client.get("/").text
+
+    assert "color-scheme: light dark" not in html
+    assert "::placeholder" in html
+    assert "textarea" in html
+    assert "color: #0f172a" in html
+    assert "setInterval" in html

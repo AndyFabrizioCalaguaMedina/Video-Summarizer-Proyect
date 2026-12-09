@@ -1,6 +1,9 @@
-"""Transcript mode: faster-whisper transcription plus a text LLM."""
+"""Transcript mode: Gemini or faster-whisper transcription plus a text LLM."""
 
 import json
+import shutil
+import tempfile
+from pathlib import Path
 
 from src.ingestor.base import MediaAsset
 from src.summarizer.errors import NoAudioStreamError, ProviderError
@@ -14,6 +17,35 @@ from .base import (
 )
 from .chunking import chunk_segments
 from .qa import EvidenceChunk, JobEvidence
+from .segmentation import extract_audio
+
+GEMINI_TRANSCRIBE_PROMPT = """Transcribe all spoken audio verbatim in its original language.
+Return only a JSON object with this exact shape:
+{
+  "segments": [{"start": 0.0, "text": "spoken words"}]
+}
+Rules:
+- "start" is the segment start time in seconds (number >= 0).
+- Preserve numbers, names, dates, and technical terms accurately in the original spoken language.
+- Return raw JSON only, no markdown fences, no extra keys."""
+
+GEMINI_TRANSCRIBE_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "segments": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "start": {"type": "number"},
+                    "text": {"type": "string"},
+                },
+                "required": ["start", "text"],
+            },
+        }
+    },
+    "required": ["segments"],
+}
 
 SUMMARY_INSTRUCTIONS = """You summarize a video from its transcript.
 Return only a JSON object with this exact shape:
@@ -46,11 +78,21 @@ Rules: exactly 3 conclusions; timestamps use MM:SS; no markdown fences; no extra
 class TranscriptProvider(SummarizerProvider):
     """Transcribe audio, then ask a text LLM for a structured summary."""
 
-    def __init__(self, config: ProviderConfig, transcriber=None, llm=None, progress=None):
+    def __init__(
+        self,
+        config: ProviderConfig,
+        transcriber=None,
+        llm=None,
+        progress=None,
+        gemini_client=None,
+        audio_extractor=None,
+    ):
         self._config = config
         self._transcriber = transcriber
         self._llm = llm
         self.progress = progress
+        self._gemini_client = gemini_client
+        self._audio_extractor = audio_extractor
 
     def summarize(self, asset: MediaAsset) -> SummaryResult:
         self.last_evidence = None
@@ -77,6 +119,9 @@ class TranscriptProvider(SummarizerProvider):
             raise ProviderError("No speech was detected in the audio track.")
 
         evidence_chunks = self._build_evidence_chunks(segments)
+        full_transcript = "\n".join(
+            f"[{chunk.time}] {chunk.text}" for chunk in evidence_chunks
+        )
         llm = self._llm or self._default_llm
 
         if len(chunks) == 1:
@@ -84,7 +129,9 @@ class TranscriptProvider(SummarizerProvider):
             payload = self._call_llm(llm, self._build_prompt(chunks[0]))
             result = parse_summary_payload(payload)
             self.last_evidence = JobEvidence(
-                grounding="transcript", chunks=evidence_chunks
+                grounding="transcript",
+                chunks=evidence_chunks,
+                full_transcript=full_transcript,
             )
             return result
 
@@ -100,7 +147,9 @@ class TranscriptProvider(SummarizerProvider):
         raw = self._call_llm(llm, self._build_reduce_prompt(partials))
         result = parse_summary_payload(raw)
         self.last_evidence = JobEvidence(
-            grounding="transcript", chunks=evidence_chunks
+            grounding="transcript",
+            chunks=evidence_chunks,
+            full_transcript=full_transcript,
         )
         return result
 
@@ -172,6 +221,108 @@ class TranscriptProvider(SummarizerProvider):
         }
 
     def _default_transcriber(self, path: str):
+        if self._config.transcriber == "whisper":
+            return self._whisper_transcriber(path)
+        if self._config.transcriber == "gemini":
+            return self._gemini_transcriber(path)
+        raise ProviderError(
+            f"Unsupported TRANSCRIBER: {self._config.transcriber}. Use 'gemini' or 'whisper'."
+        )
+
+    def _gemini_transcriber(self, path: str):
+        if not self._config.gemini_api_key:
+            raise ProviderError(
+                "GEMINI_API_KEY or GOOGLE_API_KEY is not set. Add one to .env."
+            )
+        self._report("Transcribing with Gemini")
+        workdir = Path(tempfile.mkdtemp(prefix="video-audio-"))
+        uploaded = None
+        client = None
+        try:
+            extractor = self._audio_extractor or extract_audio
+            audio_path = extractor(path, workdir / "audio.mp3")
+            client = self._gemini_client or self._build_gemini_client()
+            uploaded = client.files.upload(file=str(audio_path))
+            self._wait_until_active(client, uploaded)
+            response = client.models.generate_content(
+                model=self._config.gemini_model,
+                contents=[GEMINI_TRANSCRIBE_PROMPT, uploaded],
+                config={
+                    "response_mime_type": "application/json",
+                    "response_schema": GEMINI_TRANSCRIBE_SCHEMA,
+                },
+            )
+            return self._parse_gemini_segments(response.text or "")
+        except ProviderError:
+            raise
+        except Exception as exc:
+            raise ProviderError(f"Gemini transcription failed: {exc}") from exc
+        finally:
+            if uploaded is not None and client is not None:
+                try:
+                    client.files.delete(name=uploaded.name)
+                except Exception:
+                    pass
+            shutil.rmtree(workdir, ignore_errors=True)
+
+    def _build_gemini_client(self):
+        try:
+            from google import genai
+        except ImportError as exc:
+            raise ProviderError(
+                "google-genai is not installed. Run: pip install -r requirements.txt"
+            ) from exc
+        return genai.Client(api_key=self._config.gemini_api_key)
+
+    @staticmethod
+    def _wait_until_active(client, uploaded, attempts: int = 30, delay: float = 2.0):
+        state = getattr(uploaded, "state", None)
+        name = getattr(state, "name", state)
+        if name == "FAILED":
+            raise ProviderError("Uploaded audio processing failed.")
+        if name != "PROCESSING":
+            return
+        import time
+
+        for _ in range(attempts):
+            time.sleep(delay)
+            uploaded = client.files.get(name=uploaded.name)
+            state = getattr(uploaded, "state", None)
+            name = getattr(state, "name", state)
+            if name == "FAILED":
+                raise ProviderError("Uploaded audio processing failed.")
+            if name != "PROCESSING":
+                return
+        raise ProviderError("Uploaded audio did not finish processing in time.")
+
+    @staticmethod
+    def _parse_gemini_segments(raw: str) -> list[dict]:
+        try:
+            data = json.loads(raw)
+        except (TypeError, json.JSONDecodeError) as exc:
+            raise ProviderError(
+                f"Gemini transcription returned invalid JSON: {exc}"
+            ) from exc
+
+        items = data.get("segments") if isinstance(data, dict) else data
+        if not isinstance(items, list):
+            raise ProviderError("Gemini transcription response is missing segments.")
+
+        segments: list[dict] = []
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            text = str(item.get("text", "")).strip()
+            if not text:
+                continue
+            try:
+                start = max(0.0, float(item.get("start", 0.0)))
+            except (TypeError, ValueError):
+                start = 0.0
+            segments.append({"start": start, "text": text})
+        return segments
+
+    def _whisper_transcriber(self, path: str):
         try:
             from faster_whisper import WhisperModel
         except ImportError as exc:

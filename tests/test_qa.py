@@ -234,3 +234,115 @@ def test_cross_language_expansion_failures_return_not_found(bad_behavior):
     assert result.found is False
     assert result.citations == ()
     assert result.grounding == "transcript"
+
+
+def test_full_transcript_answers_in_single_call_without_retrieval():
+    full_text = (
+        "[00:00] Welcome to the quarterly business update.\n"
+        "[00:08] The marketing budget for next year is one hundred thousand dollars.\n"
+        "[00:15] The product launch date is March fifteenth."
+    )
+    evidence = JobEvidence(
+        grounding="transcript",
+        chunks=(
+            EvidenceChunk("00:00", "Welcome to the quarterly business update."),
+            EvidenceChunk(
+                "00:08",
+                "The marketing budget for next year is one hundred thousand dollars.",
+            ),
+            EvidenceChunk("00:15", "The product launch date is March fifteenth."),
+        ),
+        full_transcript=full_text,
+    )
+    prompts = []
+
+    def fake_llm(prompt: str) -> str:
+        prompts.append(prompt)
+        return json.dumps(
+            {
+                "answer": "El presupuesto de marketing es de 100,000 dolares.",
+                "citations": [
+                    {
+                        "time": "00:08",
+                        "quote": "The marketing budget for next year is one hundred thousand dollars.",
+                    }
+                ],
+                "found": True,
+            }
+        )
+
+    qa = QuestionAnswerer(ProviderConfig(gemini_api_key="key"), llm=fake_llm)
+    result = qa.answer("Cual es el presupuesto?", evidence)
+
+    # Single call: no keyword retrieval and no expansion call
+    assert len(prompts) == 1
+    assert full_text in prompts[0]
+    assert "same language" in prompts[0].lower()
+    assert "MM:SS" in prompts[0]
+    assert result.found is True
+    assert result.grounding == "transcript"
+    assert result.citations == (
+        Citation(
+            time="00:08",
+            quote="The marketing budget for next year is one hundred thousand dollars.",
+        ),
+    )
+
+
+def test_full_transcript_off_topic_returns_not_found_in_single_call():
+    evidence = JobEvidence(
+        grounding="transcript",
+        chunks=(EvidenceChunk("00:00", "We discuss annual marketing budgets."),),
+        full_transcript="[00:00] We discuss annual marketing budgets.",
+    )
+    prompts = []
+
+    def fake_llm(prompt: str) -> str:
+        prompts.append(prompt)
+        return json.dumps(
+            {
+                "answer": "El video no contiene informacion sobre recetas de pan.",
+                "citations": [],
+                "found": False,
+            }
+        )
+
+    qa = QuestionAnswerer(ProviderConfig(gemini_api_key="key"), llm=fake_llm)
+    result = qa.answer("Cual es la receta del pan de masa madre?", evidence)
+
+    assert len(prompts) == 1
+    assert result.found is False
+    assert result.citations == ()
+    assert result.grounding == "transcript"
+
+
+def test_full_transcript_over_budget_falls_back_to_retrieval():
+    chunks = (
+        EvidenceChunk("00:00", "Intro section about general company news."),
+        EvidenceChunk("01:00", "Redis caches tokens with a 15 minute TTL."),
+    )
+    evidence = JobEvidence(
+        grounding="transcript",
+        chunks=chunks,
+        full_transcript="[00:00] " + ("x" * 500),
+    )
+    prompts = []
+
+    def fake_llm(prompt: str) -> str:
+        prompts.append(prompt)
+        return json.dumps(
+            {
+                "answer": "Redis caches tokens with a 15 minute TTL.",
+                "citations": [{"time": "01:00", "quote": "Redis caches tokens with a 15 minute TTL."}],
+                "found": True,
+            }
+        )
+
+    config = ProviderConfig(gemini_api_key="key", qa_full_context_chars=100)
+    qa = QuestionAnswerer(config, llm=fake_llm)
+    result = qa.answer("What is the Redis TTL?", evidence)
+
+    assert len(prompts) == 1
+    assert "[01:00]" in prompts[0]
+    assert ("x" * 100) not in prompts[0]
+    assert result.found is True

@@ -265,6 +265,8 @@ def test_transcript_provider_records_transcript_evidence(tmp_path):
     assert len(provider.last_evidence.chunks) == 2
     assert provider.last_evidence.chunks[1].time == "01:15"
     assert "Streaming uploads" in provider.last_evidence.chunks[1].text
+    assert "[00:00] Intro to FastAPI" in provider.last_evidence.full_transcript
+    assert "[01:15] Streaming uploads save memory" in provider.last_evidence.full_transcript
 
 
 def test_multimodal_provider_records_summary_evidence(tmp_path):
@@ -314,7 +316,9 @@ def test_default_transcriber_passes_explicit_whisper_language(monkeypatch):
     )
     stages = []
     provider = TranscriptProvider(
-        ProviderConfig(gemini_api_key="key", whisper_language="en"),
+        ProviderConfig(
+            gemini_api_key="key", transcriber="whisper", whisper_language="en"
+        ),
         progress=stages.append,
     )
     segments = provider._default_transcriber("clip.mp4")
@@ -347,7 +351,9 @@ def test_default_transcriber_reports_detected_language_when_auto(monkeypatch):
     )
     stages = []
     provider = TranscriptProvider(
-        ProviderConfig(gemini_api_key="key", whisper_language=None),
+        ProviderConfig(
+            gemini_api_key="key", transcriber="whisper", whisper_language=None
+        ),
         progress=stages.append,
     )
     provider._default_transcriber("clip.mp4")
@@ -493,3 +499,169 @@ def test_multimodal_provider_segments_long_video(tmp_path):
     assert len(client.files.deleted) == 2
     assert "30:10" in str(client.models.calls[-1])
     assert not workdirs[0].exists()
+
+
+def test_multimodal_segments_shift_and_concatenate_transcripts(tmp_path):
+    from src.providers.multimodal_provider import SEGMENT_PROMPT, SEGMENT_SCHEMA
+
+    assert "transcript" in SEGMENT_PROMPT.lower()
+    assert "transcript" in SEGMENT_SCHEMA["properties"]
+
+    def segmenter(path, segment_seconds, workdir):
+        files = []
+        for index in range(2):
+            target = Path(workdir) / f"segment_{index}.mp4"
+            target.write_bytes(b"video")
+            files.append(target)
+        return files
+
+    seg_call = {"count": 0}
+
+    class TwoSegmentModels:
+        def __init__(self):
+            self.calls = []
+
+        def generate_content(self, **kwargs):
+            self.calls.append(kwargs)
+            contents = kwargs.get("contents")
+            prompt = contents[0] if isinstance(contents, list) else contents
+            if "SEGMENT" in prompt:
+                seg_call["count"] += 1
+                if seg_call["count"] == 1:
+                    payload = {
+                        "chunk_summary": "First half",
+                        "timestamps": [{"time": "00:10", "description": "Budget"}],
+                        "key_points": ["Budget 100k"],
+                        "transcript": "[00:10] The marketing budget is 100,000 dollars.",
+                    }
+                else:
+                    payload = {
+                        "chunk_summary": "Second half",
+                        "timestamps": [{"time": "00:25", "description": "Launch"}],
+                        "key_points": ["Launch March 15"],
+                        "transcript": "[00:25] Product launch is March fifteenth.",
+                    }
+                return type("Response", (), {"text": json.dumps(payload)})()
+            return type("Response", (), {"text": valid_payload()})()
+
+    client = type("Client", (), {"files": MultiFakeFiles(), "models": TwoSegmentModels()})()
+    provider = MultimodalProvider(
+        ProviderConfig(gemini_api_key="key", multimodal_segment_seconds=1800),
+        client=client,
+        segmenter=segmenter,
+    )
+    provider.summarize(make_asset(tmp_path, duration_sec=4000.0))
+
+    # No extra API calls beyond the 2 segments + 1 reduce
+    assert len(client.models.calls) == 3
+    assert provider.last_evidence is not None
+    assert "[00:10] The marketing budget is 100,000 dollars." in provider.last_evidence.full_transcript
+    assert "[30:25] Product launch is March fifteenth." in provider.last_evidence.full_transcript
+
+
+def test_config_transcriber_and_qa_budget_defaults_and_env():
+    default_cfg = ProviderConfig.from_env({})
+    assert default_cfg.transcriber == "gemini"
+    assert default_cfg.qa_full_context_chars == 400000
+
+    custom_cfg = ProviderConfig.from_env(
+        {"TRANSCRIBER": "WHISPER", "QA_FULL_CONTEXT_CHARS": "12345"}
+    )
+    assert custom_cfg.transcriber == "whisper"
+    assert custom_cfg.qa_full_context_chars == 12345
+
+
+def test_factory_validates_transcriber_and_gemini_key_requirement():
+    with pytest.raises(ProviderError, match="TRANSCRIBER"):
+        ProviderFactory.create(
+            "transcript", ProviderConfig(gemini_api_key="key", transcriber="unknown")
+        )
+
+    # Even with DeepSeek text LLM, default gemini transcriber requires GEMINI_API_KEY
+    with pytest.raises(ProviderError, match="GEMINI_API_KEY"):
+        ProviderFactory.create(
+            "transcript",
+            ProviderConfig(
+                gemini_api_key=None,
+                deepseek_api_key="dk",
+                text_llm="deepseek",
+                transcriber="gemini",
+            ),
+        )
+
+    # Whisper transcriber + DeepSeek text LLM works without GEMINI_API_KEY
+    provider = ProviderFactory.create(
+        "transcript",
+        ProviderConfig(
+            gemini_api_key=None,
+            deepseek_api_key="dk",
+            text_llm="deepseek",
+            transcriber="whisper",
+        ),
+    )
+    assert isinstance(provider, TranscriptProvider)
+
+
+def test_gemini_transcriber_extracts_audio_uploads_deletes_and_reports_stage(tmp_path):
+    extracted_dirs = []
+
+    def fake_extractor(path, output_path, ffmpeg_path="ffmpeg", runner=None):
+        output_path = Path(output_path)
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        output_path.write_bytes(b"mono-audio")
+        extracted_dirs.append(output_path.parent)
+        return output_path
+
+    transcript_json = json.dumps(
+        {
+            "segments": [
+                {"start": 0.0, "text": "Welcome everyone."},
+                {"start": 8.5, "text": "The marketing budget is 100,000 dollars."},
+            ]
+        }
+    )
+    client = FakeClient(transcript_json)
+    stages = []
+    provider = TranscriptProvider(
+        ProviderConfig(gemini_api_key="key", transcriber="gemini"),
+        llm=lambda prompt: valid_payload(),
+        progress=stages.append,
+        gemini_client=client,
+        audio_extractor=fake_extractor,
+    )
+    result = provider.summarize(make_asset(tmp_path))
+
+    assert result.conclusions == ("A", "B", "C")
+    assert "Transcribing with Gemini" in stages
+    assert client.files.uploaded is not None
+    assert client.files.deleted == ["files/1"]
+    assert not extracted_dirs[0].exists()
+    assert provider.last_evidence is not None
+    assert "[00:08] The marketing budget is 100,000 dollars." in provider.last_evidence.full_transcript
+
+
+def test_gemini_transcriber_requires_api_key(tmp_path):
+    provider = TranscriptProvider(
+        ProviderConfig(gemini_api_key=None, transcriber="gemini")
+    )
+    with pytest.raises(ProviderError, match="GEMINI_API_KEY"):
+        provider._default_transcriber(str(tmp_path / "clip.mp4"))
+
+
+def test_extract_audio_runs_ffmpeg_mono(tmp_path):
+    from src.providers.segmentation import extract_audio
+
+    commands = []
+
+    def fake_runner(cmd):
+        commands.append(cmd)
+        Path(cmd[-1]).write_bytes(b"mp3")
+        return type("Completed", (), {"returncode": 0, "stderr": ""})()
+
+    out = extract_audio(
+        tmp_path / "in.mp4", tmp_path / "out.mp3", runner=fake_runner
+    )
+    assert out.exists()
+    assert "-vn" in commands[0]
+    assert "-ac" in commands[0]
+    assert "1" in commands[0]

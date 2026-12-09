@@ -58,3 +58,48 @@ def split_video(
     if not segments:
         raise ProviderError("ffmpeg produced no video segments.")
     return segments
+
+
+def extract_audio(
+    path,
+    output_path,
+    ffmpeg_path: str = "ffmpeg",
+    runner=None,
+) -> Path:
+    """Extract the audio track to a small mono MP3 file using ffmpeg."""
+    output_path = Path(output_path)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    command = [
+        ffmpeg_path,
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-y",
+        "-i",
+        str(path),
+        "-vn",
+        "-ac",
+        "1",
+        "-ar",
+        "16000",
+        "-b:a",
+        "32k",
+        str(output_path),
+    ]
+    exec_runner = runner or run_ffmpeg
+    try:
+        completed = exec_runner(command)
+    except FileNotFoundError as exc:
+        raise ProviderError(
+            "ffmpeg was not found. Install ffmpeg or add it to PATH."
+        ) from exc
+    except OSError as exc:
+        raise ProviderError(f"Could not run ffmpeg: {exc}") from exc
+
+    if getattr(completed, "returncode", 1) != 0:
+        detail = (getattr(completed, "stderr", "") or "").strip()
+        raise ProviderError(f"ffmpeg failed to extract audio: {detail}")
+
+    if not output_path.exists() or output_path.stat().st_size == 0:
+        raise ProviderError("ffmpeg produced no audio file.")
+    return output_path
