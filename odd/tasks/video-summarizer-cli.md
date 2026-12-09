@@ -33,6 +33,7 @@ Branch: `feature/video-summarizer-cli` (repo currently has no commits). Delivery
 - **S26 — Multimodal jobs keep a transcript too.** The segment prompt and its response schema gain a `transcript` field holding the spoken text of that segment, so a multimodal job can answer specific questions instead of only repeating its summary. The segment transcripts are shifted by their time offset and concatenated into the job's full transcript. This adds no extra API call, because the text comes back in the same segment response.
 - **S27 — Readable controls and visible progress.** The page stops declaring `color-scheme: light dark`, which made the browser paint light text inside the forced white fields. Text inputs, selects, and textareas set an explicit dark `color`, a white `background`, and a readable placeholder colour. The status line shows the elapsed seconds next to the current stage, so a long transcription is visibly moving.
 - **S28 — Chunked audio transcription.** Gemini transcription is split by time so the output token budget of a single call never truncates a long recording. When the extracted audio is longer than `TRANSCRIBE_CHUNK_SECONDS` (default 600), the audio is cut into consecutive chunks with ffmpeg, each chunk is uploaded and transcribed on its own, each returned `start` is offset by that chunk's start time, and the chunk transcripts are concatenated in order. Progress reports `Transcribing part N/M with Gemini`. A recording shorter than one chunk keeps the single-call path. Every uploaded file is deleted after its own chunk and the temporary directory is always removed. A failure in any chunk fails the job with the existing `ProviderError` taxonomy, and the resulting segments are identical in shape to the single-call path, so the full transcript and the evidence chunks are built the same way.
+- **S29 — The answer mode follows the question.** The answer prompt classifies the question and applies exactly one of two rules. For a question that asks for a fact, a figure, a date, a name, or a direct quote, it answers only from what the transcript states and never infers. For a question that explicitly asks for an opinion, a comparison, a ranking, or a recommendation, it answers in two clearly separated parts inside the same `answer` string: first what the video states, with citations, then a labelled inference section, prefixed with `Inference:` or `Inferencia:` in the question's language, that reasons from the cited evidence. An inference is never placed in `citations` and never presented as a verbatim quote. `found` is true when the transcript contains the evidence the inference rests on, and false only when the transcript has nothing relevant. The response shape is unchanged, so the existing UI keeps working without modification.
 
 ## Tasks
 
@@ -65,6 +66,8 @@ Branch: `feature/video-summarizer-cli` (repo currently has no commits). Delivery
 | T25 | S24-S27 | delegated (antigravity) | done | 125 passed; real 4/4 questions correct |
 | T26 | S28 | delegated (antigravity) | done | `split_audio`, `TRANSCRIBE_CHUNK_SECONDS`, chunked `_gemini_transcriber` with offsets & MM:SS timestamps |
 | T27 | S28 | delegated (antigravity) | done | `pytest` 130 passed; real 630s `tenmin.wav` slice: 2 chunks, 82 segs, last 622.0s in 24.39s; `demo.mp4` CLI exit 0 (12s) |
+| T28 | S29 | delegated (antigravity) | pending | question-type-aware answer mode |
+| T29 | S29 | delegated (antigravity) | pending | suite green + real complex-question run |
 
 ## Log
 
@@ -241,3 +244,15 @@ Full HTTP product path also verified against a running server, which is what the
 Honest limitation found and accepted: the synthetic SAPI voice was transcribed with garbled words, for example `Detalle en Reboot de Cherm Plan`, while real human speech in `demo.mp4` transcribed exactly. Robotic synthetic speech is an adversarial input, so this is not evidence of a defect on real recordings, but it does mean the current `gemini-3.5-flash-lite` model is the cheapest option and a stronger model is the lever if real lecture transcription ever looks wrong. That is a cost decision for the user, not something to change silently.
 
 Suite: **130 passed**.
+
+### L21 — Complex questions work, but the prompt forbids the one thing the user wanted (2026-12-08)
+
+Asked whether the app can now answer more complex questions. Verified with six real questions against a 45 minute class transcript, real Gemini, no fakes.
+
+What now works, and did not before: relating the criticism of the second group to the professor's final recommendations, answered with three citations spanning `05:15`, `11:00` and `12:45`; explaining the common underlying error the professor named and how it shows in each of the three groups, with four citations; condensing what the professor expects into two sentences from two separate parts of the class; and naming the single positive aspect recognised for the third group. Latency 2.3 to 3.1 seconds. The off-topic question still returns `found: false`. Multi-hop reasoning across the whole recording is the real gain of reading the full transcript.
+
+One honest limit surfaced. Asked to compare the three criticisms and say which group had the most serious problem, the answer was `found: false` with a correct and useful explanation that the transcript lists the criticisms but never ranks them. That is accurate, and it is also not what a user asking that question wants. The cause is the prompt rule that forbids inference, which was written to stop hallucinations and now also forbids synthesis.
+
+The UI was checked and does not mislead: it renders the answer and citations and ignores `found`, so a useful answer is never shown as a failure.
+
+The user chose the middle option: reason only when the question explicitly asks for an opinion, comparison or recommendation, and stay strict for factual questions. S29 records that as two explicit modes inside one prompt, with the inference labelled in the answer's language and never placed in citations, keeping the response shape unchanged.
