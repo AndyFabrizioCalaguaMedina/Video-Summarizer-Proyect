@@ -283,3 +283,13 @@ The gap: that cache was recommended and never implemented. `JobStore` holds jobs
 S30 closes it: content-based cache key from size plus three sampled one mebibyte windows, so hashing stays fast on multi-gigabyte files; a hit skips transcription and reports `Using cached transcript`; a miss transcribes and writes afterwards; a corrupt cache is a miss and a failed write never fails a job.
 
 Process correction recorded: source and tests go to antigravity, the specification document and verification probes stay with the orchestrator, and probes live outside the repository. Git authorship cannot demonstrate this because every commit shares the user's git identity, so the division of work is a process fact rather than an auditable one.
+
+### L24 — Cache verified: the heavy work is paid once (2026-12-08)
+
+Independently verified the cache on `demo.mp4` with a clean cache directory. First run 11.3 seconds, reported `Transcribing with Gemini`, and wrote one cache file keyed by content. Second run 3.1 seconds, reported `Using cached transcript`, made no transcription call, and produced a byte identical transcript and identical evidence chunks. Speedup 3.7x on a 20 second clip; the win grows with length because transcription is the expensive step and the summary call is all that remains.
+
+One honest correction to my own expectation: I asserted the executive summary would be identical too, and it is not. That is not a cache defect. The summary is a fresh model call on every run and language models are not deterministic, so the wording changes while the content stays the same. The cached artefact is the transcript, and that is identical, which is what S30 specifies.
+
+Consequence for the user's heavy-video question: a 100 minute recording would have cost roughly 223 seconds of transcription on every run. Now it costs that once, and every later run pays only the summary call.
+
+Suite: **140 passed**.
