@@ -227,3 +227,17 @@ Then measured the case the user actually cares about, a long recording, and foun
 A cleaner probe was prepared: ten minutes of unique spoken text generated locally with Windows SAPI, 78080 characters, written to `tenmin.wav`. That file is the acceptance input for S28 and T26.
 
 S28 and T26 fix it by chunking the extracted audio into ten minute parts and offsetting each part's timestamps, which bounds every call and keeps the transcript complete for multi-hour videos.
+
+### L20 — Chunked transcription verified on a real long recording (2026-12-08)
+
+The SAPI probe turned out to be **100 minutes**, not ten: 78080 characters at the default speech rate is about 14200 words. That made it a better test than planned, an actual long recording. The delegated run separately cut a 630 second slice and got 2 chunks, 82 segments, last timestamp 622.0s, in 24.39 seconds.
+
+Real result on the full file with `TRANSCRIBE_CHUNK_SECONDS=600`: 11 parts, **1400 segments, 70141 characters, last timestamp 6052s (100.9 min) in 223.5 seconds**. Before the change the same file transcribed in a single call returned 140 segments and stopped at 6 seconds. The transcript is now complete instead of truncated, and the progress line moved part by part.
+
+The short path is intact. The 20 second `demo.mp4` still takes the single-call route: transcription plus summary in 10.9 seconds, and the four questions still behave correctly, two Spanish questions answered in Spanish with exact citations, the meta question answered from the full transcript, and the off-topic question returning `found: false`.
+
+Full HTTP product path also verified against a running server, which is what the user actually uses: page served with no `color-scheme` declaration, an explicit `color: #0f172a` on the fields and a readable placeholder; upload, job creation and polling with visible elapsed seconds; `Completed (12.3s)`; `output_html` present; then four questions over HTTP, each answered in 2.2 to 2.5 seconds, in Spanish, with citations, and two honest `found: false` answers.
+
+Honest limitation found and accepted: the synthetic SAPI voice was transcribed with garbled words, for example `Detalle en Reboot de Cherm Plan`, while real human speech in `demo.mp4` transcribed exactly. Robotic synthetic speech is an adversarial input, so this is not evidence of a defect on real recordings, but it does mean the current `gemini-3.5-flash-lite` model is the cheapest option and a stronger model is the lever if real lecture transcription ever looks wrong. That is a cost decision for the user, not something to change silently.
+
+Suite: **130 passed**.
