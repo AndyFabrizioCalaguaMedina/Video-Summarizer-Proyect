@@ -256,3 +256,15 @@ One honest limit surfaced. Asked to compare the three criticisms and say which g
 The UI was checked and does not mislead: it renders the answer and citations and ignores `found`, so a useful answer is never shown as a failure.
 
 The user chose the middle option: reason only when the question explicitly asks for an opinion, comparison or recommendation, and stay strict for factual questions. S29 records that as two explicit modes inside one prompt, with the inference labelled in the answer's language and never placed in citations, keeping the response shape unchanged.
+
+### L22 — The two answer modes work on real questions (2026-12-08)
+
+Re-ran the same six complex questions against the 45 minute class transcript after S29, real Gemini, no fakes. All three acceptance conditions hold.
+
+The comparison question that previously returned `found: false` now returns `found: true`, states the three criticisms with four citations (`02:20`, `05:15`, `08:45`, `12:45`) and then adds a separate `Inferencia:` paragraph that reasons from that evidence. The strict question `Cual es la fecha de entrega final y que porcentaje de la nota vale?` stayed strict and correct, `15 de marzo` and `cuarenta por ciento`, with a single citation and no inference section. The off-topic sourdough question still returns `found: false` with no citations. Multi-hop behaviour is unchanged: the criticism-to-recommendation question cites `05:15`, `07:00` and `11:00`, and the common-error question cites four segments.
+
+Latency 2.4 to 3.8 seconds per question, slightly above the previous 2.3 to 3.1 because the reasoned answers are longer.
+
+Honest observation on quality: the inference paragraph is verbose and hedged. On the ranking question it names the common error and then points at the second and third groups instead of committing to a single worst group. The label makes the uncertainty visible, which is the point of the design, but a reader who wants one answer gets a qualified one. Tightening that would need either a stronger model or a prompt instruction to commit to a single choice when the evidence supports it.
+
+Suite: **133 passed**.
