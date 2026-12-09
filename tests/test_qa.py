@@ -346,3 +346,66 @@ def test_full_transcript_over_budget_falls_back_to_retrieval():
     assert "[01:00]" in prompts[0]
     assert ("x" * 100) not in prompts[0]
     assert result.found is True
+
+
+def test_qa_prompt_defines_strict_and_reasoned_modes_with_inference_label():
+    from src.providers.qa import QA_INSTRUCTIONS
+
+    lower = QA_INSTRUCTIONS.lower()
+    # Strict factual mode
+    assert "strict" in lower
+    assert "fact" in lower and "date" in lower
+    # Reasoned mode for opinion / comparison / ranking / recommendation
+    assert "comparison" in lower
+    assert "opinion" in lower
+    assert "ranking" in lower
+    assert "recommendation" in lower
+    # Explicit inference labels in English and Spanish
+    assert "Inference:" in QA_INSTRUCTIONS
+    assert "Inferencia:" in QA_INSTRUCTIONS
+    assert "citations" in lower
+
+
+def test_parse_answer_payload_preserves_inference_answer_found_and_citations():
+    answer_text = (
+        "El video indica que el Grupo A tuvo fallas de datos y el Grupo B tuvo "
+        "errores criticos de seguridad.\n\n"
+        "Inferencia: El Grupo B tuvo el problema mas grave porque expuso credenciales."
+    )
+    raw = json.dumps(
+        {
+            "answer": answer_text,
+            "citations": [
+                {"time": "2:10", "quote": "Grupo A had missing validation."},
+                {"time": "4:05", "quote": "Grupo B committed API keys."},
+            ],
+            "found": True,
+        }
+    )
+
+    result = parse_answer_payload(raw, grounding="transcript")
+
+    assert result.found is True
+    assert result.grounding == "transcript"
+    assert "Inferencia:" in result.answer
+    assert result.answer == answer_text
+    assert result.citations == (
+        Citation(time="02:10", quote="Grupo A had missing validation."),
+        Citation(time="04:05", quote="Grupo B committed API keys."),
+    )
+
+
+def test_parse_answer_payload_not_found_without_citations_stays_false():
+    raw = json.dumps(
+        {
+            "answer": "El video no contiene informacion sobre ese tema.",
+            "citations": [],
+            "found": False,
+        }
+    )
+
+    result = parse_answer_payload(raw, grounding="transcript")
+
+    assert result.found is False
+    assert result.citations == ()
+    assert "no contiene" in result.answer.lower()

@@ -133,11 +133,19 @@ Return only a JSON object with this exact shape:
   "citations": [{"time": "MM:SS", "quote": "short verbatim quote from the transcript"}],
   "found": true
 }
-Rules:
-- Answer ONLY from the provided transcript or excerpts. Never invent or infer facts not explicitly present.
+Classify the user's question and apply exactly ONE of these two modes:
+1. Strict mode (when the question asks for a fact, figure, date, name, or direct quote):
+   - Answer ONLY with what the transcript explicitly states. Never infer, extrapolate, or add an Inference/Inferencia section.
+2. Reasoned mode (when the question explicitly asks for an opinion, comparison, ranking, or recommendation):
+   - Answer in two clearly separated parts inside the same "answer" string:
+     (a) First, state what the video explicitly says, supported by verbatim quotes in "citations".
+     (b) Second, add a new paragraph prefixed with "Inference:" (if the question is in English) or "Inferencia:" (if the question is in Spanish, or the matching word in the question's language) that reasons strictly from the cited evidence.
+   - NEVER place any inference inside "citations" and NEVER present an inference as a verbatim quote.
+General rules:
 - Write "answer" strictly in the same language as the user's question (never mix languages).
-- When found is true, include citations with timestamps in MM:SS format taken directly from the transcript.
-- If the provided text does not contain enough information to answer the question, set "found": false, "citations": [], and clearly state in "answer" (in the same language as the question) that the video does not contain that information.
+- "citations" must contain ONLY short verbatim quotes from the transcript with their MM:SS timestamps.
+- Set "found": true when the transcript contains the evidence supporting the answer or inference.
+- Set "found": false and "citations": [] ONLY when the transcript has nothing relevant to answer the question, and state clearly in "answer" (in the same language as the question) that the video does not contain that information. Never invent content.
 - Return raw JSON only, no markdown fences, no extra keys."""
 
 EXPANSION_INSTRUCTIONS = """Given a user's question and a short sample of a video transcript, produce search keywords in the SAME language as the transcript sample (including direct translations and synonyms of the question's key concepts) so lexical search can find relevant excerpts.
