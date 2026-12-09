@@ -63,8 +63,8 @@ Branch: `feature/video-summarizer-cli` (repo currently has no commits). Delivery
 | T23 | S27 | delegated (antigravity) | done | b468b69; color-scheme removed, explicit colors |
 | T24 | S24 | delegated (antigravity) | done | b468b69; real 9.4s run on demo.mp4 |
 | T25 | S24-S27 | delegated (antigravity) | done | 125 passed; real 4/4 questions correct |
-| T26 | S28 | delegated (antigravity) | pending | chunked audio transcription with offset |
-| T27 | S28 | delegated (antigravity) | pending | suite green + real 10-minute unique-speech run |
+| T26 | S28 | delegated (antigravity) | done | `split_audio`, `TRANSCRIBE_CHUNK_SECONDS`, chunked `_gemini_transcriber` with offsets & MM:SS timestamps |
+| T27 | S28 | delegated (antigravity) | done | `pytest` 130 passed; real 630s `tenmin.wav` slice: 2 chunks, 82 segs, last 622.0s in 24.39s; `demo.mp4` CLI exit 0 (12s) |
 
 ## Log
 

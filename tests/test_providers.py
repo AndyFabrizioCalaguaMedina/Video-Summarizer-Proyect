@@ -665,3 +665,199 @@ def test_extract_audio_runs_ffmpeg_mono(tmp_path):
     assert "-vn" in commands[0]
     assert "-ac" in commands[0]
     assert "1" in commands[0]
+
+
+def test_config_transcribe_chunk_seconds_default_and_env():
+    assert ProviderConfig.from_env({}).transcribe_chunk_seconds == 600
+    assert (
+        ProviderConfig.from_env({"TRANSCRIBE_CHUNK_SECONDS": "300"}).transcribe_chunk_seconds
+        == 300
+    )
+
+
+def test_split_audio_runs_ffmpeg_segment_copy(tmp_path):
+    from src.providers.segmentation import split_audio
+
+    commands = []
+
+    def fake_runner(cmd):
+        commands.append(cmd)
+        out_dir = Path(cmd[-1]).parent
+        (out_dir / "chunk_000.mp3").write_bytes(b"a")
+        (out_dir / "chunk_001.mp3").write_bytes(b"b")
+        return type("Completed", (), {"returncode": 0, "stderr": ""})()
+
+    chunks = split_audio(
+        tmp_path / "audio.mp3", 600, tmp_path / "chunks", runner=fake_runner
+    )
+    assert [c.name for c in chunks] == ["chunk_000.mp3", "chunk_001.mp3"]
+    assert "-segment_time" in commands[0]
+    assert "600" in commands[0]
+    assert "-reset_timestamps" in commands[0]
+
+    def failing_runner(cmd):
+        return type("Completed", (), {"returncode": 1, "stderr": "bad audio"})()
+
+    with pytest.raises(ProviderError, match="split audio"):
+        split_audio(
+            tmp_path / "audio.mp3", 600, tmp_path / "bad_chunks", runner=failing_runner
+        )
+
+
+def test_gemini_transcriber_chunks_long_audio_applies_offsets_and_preserves_order(tmp_path):
+    extracted_dirs = []
+
+    def fake_extractor(path, output_path, ffmpeg_path="ffmpeg", runner=None):
+        output_path = Path(output_path)
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        output_path.write_bytes(b"mono-audio")
+        extracted_dirs.append(output_path.parent)
+        return output_path
+
+    def fake_splitter(audio_path, chunk_seconds, workdir, ffmpeg_path="ffmpeg", runner=None):
+        assert chunk_seconds == 600
+        workdir = Path(workdir)
+        workdir.mkdir(parents=True, exist_ok=True)
+        files = []
+        for idx in range(3):
+            target = workdir / f"chunk_{idx:03d}.mp3"
+            target.write_bytes(b"chunk")
+            files.append(target)
+        return files
+
+    part_responses = [
+        json.dumps({"segments": [{"time": "00:05", "text": "Part one intro."}]}),
+        json.dumps({"segments": [{"time": "00:12", "text": "Part two middle."}]}),
+        json.dumps({"segments": [{"start": 30.0, "text": "Part three finale."}]}),
+    ]
+    call_idx = {"n": 0}
+
+    class SequentialModels:
+        def __init__(self):
+            self.calls = []
+
+        def generate_content(self, **kwargs):
+            self.calls.append(kwargs)
+            resp = part_responses[call_idx["n"]]
+            call_idx["n"] += 1
+            return type("Response", (), {"text": resp})()
+
+    files_api = MultiFakeFiles()
+    client = type("Client", (), {"files": files_api, "models": SequentialModels()})()
+    stages = []
+
+    provider = TranscriptProvider(
+        ProviderConfig(
+            gemini_api_key="key", transcriber="gemini", transcribe_chunk_seconds=600
+        ),
+        llm=lambda prompt: valid_payload(),
+        progress=stages.append,
+        gemini_client=client,
+        audio_extractor=fake_extractor,
+        audio_splitter=fake_splitter,
+    )
+    provider.summarize(make_asset(tmp_path))
+
+    assert len(client.models.calls) == 3
+    assert files_api.deleted == ["files/1", "files/2", "files/3"]
+    assert not extracted_dirs[0].exists()
+    assert "Transcribing part 1/3 with Gemini" in stages
+    assert "Transcribing part 2/3 with Gemini" in stages
+    assert "Transcribing part 3/3 with Gemini" in stages
+    assert provider.last_evidence is not None
+    assert [c.time for c in provider.last_evidence.chunks] == ["00:05", "10:12", "20:30"]
+    assert [c.text for c in provider.last_evidence.chunks] == [
+        "Part one intro.",
+        "Part two middle.",
+        "Part three finale.",
+    ]
+    assert "[00:05] Part one intro." in provider.last_evidence.full_transcript
+    assert "[10:12] Part two middle." in provider.last_evidence.full_transcript
+    assert "[20:30] Part three finale." in provider.last_evidence.full_transcript
+
+
+def test_gemini_transcriber_short_audio_single_chunk_uses_single_call(tmp_path):
+    def fake_extractor(path, output_path, ffmpeg_path="ffmpeg", runner=None):
+        output_path = Path(output_path)
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        output_path.write_bytes(b"mono-audio")
+        return output_path
+
+    def fake_splitter(audio_path, chunk_seconds, workdir, ffmpeg_path="ffmpeg", runner=None):
+        workdir = Path(workdir)
+        workdir.mkdir(parents=True, exist_ok=True)
+        target = workdir / "chunk_000.mp3"
+        target.write_bytes(b"chunk")
+        return [target]
+
+    client = FakeClient(
+        json.dumps({"segments": [{"start": 2.0, "text": "Short clip."}]})
+    )
+    stages = []
+    provider = TranscriptProvider(
+        ProviderConfig(gemini_api_key="key", transcriber="gemini"),
+        llm=lambda prompt: valid_payload(),
+        progress=stages.append,
+        gemini_client=client,
+        audio_extractor=fake_extractor,
+        audio_splitter=fake_splitter,
+    )
+    provider.summarize(make_asset(tmp_path))
+
+    assert len(client.models.calls) == 1
+    assert client.files.deleted == ["files/1"]
+    assert "Transcribing with Gemini" in stages
+    assert not any("part 1/1" in s for s in stages)
+
+
+def test_gemini_transcriber_chunk_failure_raises_provider_error_and_cleans_up(tmp_path):
+    extracted_dirs = []
+
+    def fake_extractor(path, output_path, ffmpeg_path="ffmpeg", runner=None):
+        output_path = Path(output_path)
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        output_path.write_bytes(b"mono-audio")
+        extracted_dirs.append(output_path.parent)
+        return output_path
+
+    def fake_splitter(audio_path, chunk_seconds, workdir, ffmpeg_path="ffmpeg", runner=None):
+        workdir = Path(workdir)
+        workdir.mkdir(parents=True, exist_ok=True)
+        files = []
+        for idx in range(2):
+            target = workdir / f"chunk_{idx:03d}.mp3"
+            target.write_bytes(b"chunk")
+            files.append(target)
+        return files
+
+    call_idx = {"n": 0}
+
+    class FailingSecondChunkModels:
+        def generate_content(self, **kwargs):
+            call_idx["n"] += 1
+            if call_idx["n"] == 1:
+                return type(
+                    "Response",
+                    (),
+                    {"text": json.dumps({"segments": [{"start": 1.0, "text": "OK"}]})},
+                )()
+            raise RuntimeError("transient API failure")
+
+    files_api = MultiFakeFiles()
+    client = type(
+        "Client", (), {"files": files_api, "models": FailingSecondChunkModels()}
+    )()
+
+    provider = TranscriptProvider(
+        ProviderConfig(gemini_api_key="key", transcriber="gemini"),
+        llm=lambda prompt: valid_payload(),
+        gemini_client=client,
+        audio_extractor=fake_extractor,
+        audio_splitter=fake_splitter,
+    )
+
+    with pytest.raises(ProviderError, match="part 2/2|transcription failed"):
+        provider.summarize(make_asset(tmp_path))
+
+    assert files_api.deleted == ["files/1", "files/2"]
+    assert not extracted_dirs[0].exists()

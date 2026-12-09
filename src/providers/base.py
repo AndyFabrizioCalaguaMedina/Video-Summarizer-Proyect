@@ -109,6 +109,7 @@ class ProviderConfig:
     ffprobe_path: str = "ffprobe"
     transcript_chunk_chars: int = 12000
     multimodal_segment_seconds: int = 1800
+    transcribe_chunk_seconds: int = 600
     qa_full_context_chars: int = 400000
 
     @classmethod
@@ -129,6 +130,7 @@ class ProviderConfig:
             multimodal_segment_seconds=_int_env(
                 values, "MULTIMODAL_SEGMENT_SECONDS", 1800
             ),
+            transcribe_chunk_seconds=_int_env(values, "TRANSCRIBE_CHUNK_SECONDS", 600),
             qa_full_context_chars=_int_env(values, "QA_FULL_CONTEXT_CHARS", 400000),
         )
 

@@ -80,7 +80,7 @@ Options: `--mode transcript|multimodal`, `--format markdown|json`, `--output PAT
 
 Transcription engine: `TRANSCRIBER=gemini` (default) extracts a small mono audio track and transcribes with Gemini (no Whisper model download or language guessing). Set `TRANSCRIBER=whisper` to use local `faster-whisper`; `WHISPER_LANGUAGE` (empty/`auto`, or an ISO code like `en`/`es`) and `--whisper-language CODE` apply only to `whisper` (if local Whisper misdetects a video's language and produces garbled text, set `WHISPER_LANGUAGE` to the real language).
 
-Long-video and Q&A tuning lives in `.env`: `TRANSCRIPT_CHUNK_CHARS` (default `12000`), `MULTIMODAL_SEGMENT_SECONDS` (default `1800`), and `QA_FULL_CONTEXT_CHARS` (default `400000`, answering from the full transcript in a single call before falling back to retrieval).
+Long-video and Q&A tuning lives in `.env`: `TRANSCRIBE_CHUNK_SECONDS` (default `600`, audio chunk duration for Gemini transcription), `TRANSCRIPT_CHUNK_CHARS` (default `12000`), `MULTIMODAL_SEGMENT_SECONDS` (default `1800`), and `QA_FULL_CONTEXT_CHARS` (default `400000`, answering from the full transcript in a single call before falling back to retrieval).
 
 ### Web app
 

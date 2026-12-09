@@ -103,3 +103,52 @@ def extract_audio(
     if not output_path.exists() or output_path.stat().st_size == 0:
         raise ProviderError("ffmpeg produced no audio file.")
     return output_path
+
+
+def split_audio(
+    path,
+    chunk_seconds: int,
+    workdir,
+    ffmpeg_path: str = "ffmpeg",
+    runner=None,
+) -> list[Path]:
+    """Split an audio file into consecutive numbered chunks using stream copy."""
+    workdir = Path(workdir)
+    workdir.mkdir(parents=True, exist_ok=True)
+    pattern = workdir / "chunk_%03d.mp3"
+    command = [
+        ffmpeg_path,
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-y",
+        "-i",
+        str(path),
+        "-c",
+        "copy",
+        "-f",
+        "segment",
+        "-segment_time",
+        str(chunk_seconds),
+        "-reset_timestamps",
+        "1",
+        str(pattern),
+    ]
+    exec_runner = runner or run_ffmpeg
+    try:
+        completed = exec_runner(command)
+    except FileNotFoundError as exc:
+        raise ProviderError(
+            "ffmpeg was not found. Install ffmpeg or add it to PATH."
+        ) from exc
+    except OSError as exc:
+        raise ProviderError(f"Could not run ffmpeg: {exc}") from exc
+
+    if getattr(completed, "returncode", 1) != 0:
+        detail = (getattr(completed, "stderr", "") or "").strip()
+        raise ProviderError(f"ffmpeg failed to split audio: {detail}")
+
+    chunks = sorted(workdir.glob("chunk_*.mp3"))
+    if not chunks:
+        raise ProviderError("ffmpeg produced no audio chunks.")
+    return chunks

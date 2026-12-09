@@ -12,20 +12,21 @@ from .base import (
     ProviderConfig,
     SummarizerProvider,
     SummaryResult,
+    _time_to_seconds,
     format_mmss,
     parse_summary_payload,
 )
 from .chunking import chunk_segments
 from .qa import EvidenceChunk, JobEvidence
-from .segmentation import extract_audio
+from .segmentation import extract_audio, split_audio
 
-GEMINI_TRANSCRIBE_PROMPT = """Transcribe all spoken audio verbatim in its original language.
+GEMINI_TRANSCRIBE_PROMPT = """Transcribe all spoken audio verbatim in its original language, grouped into natural sentences or ~15-30 second segments.
 Return only a JSON object with this exact shape:
 {
-  "segments": [{"start": 0.0, "text": "spoken words"}]
+  "segments": [{"time": "00:00", "text": "spoken words"}]
 }
 Rules:
-- "start" is the segment start time in seconds (number >= 0).
+- "time" is the segment start timestamp in MM:SS format relative to the start of this audio clip (from 00:00 up to the clip's end).
 - Preserve numbers, names, dates, and technical terms accurately in the original spoken language.
 - Return raw JSON only, no markdown fences, no extra keys."""
 
@@ -37,10 +38,10 @@ GEMINI_TRANSCRIBE_SCHEMA = {
             "items": {
                 "type": "object",
                 "properties": {
-                    "start": {"type": "number"},
+                    "time": {"type": "string"},
                     "text": {"type": "string"},
                 },
-                "required": ["start", "text"],
+                "required": ["time", "text"],
             },
         }
     },
@@ -86,6 +87,7 @@ class TranscriptProvider(SummarizerProvider):
         progress=None,
         gemini_client=None,
         audio_extractor=None,
+        audio_splitter=None,
     ):
         self._config = config
         self._transcriber = transcriber
@@ -93,6 +95,7 @@ class TranscriptProvider(SummarizerProvider):
         self.progress = progress
         self._gemini_client = gemini_client
         self._audio_extractor = audio_extractor
+        self._audio_splitter = audio_splitter
 
     def summarize(self, asset: MediaAsset) -> SummaryResult:
         self.last_evidence = None
@@ -234,15 +237,67 @@ class TranscriptProvider(SummarizerProvider):
             raise ProviderError(
                 "GEMINI_API_KEY or GOOGLE_API_KEY is not set. Add one to .env."
             )
-        self._report("Transcribing with Gemini")
         workdir = Path(tempfile.mkdtemp(prefix="video-audio-"))
-        uploaded = None
-        client = None
         try:
             extractor = self._audio_extractor or extract_audio
             audio_path = extractor(path, workdir / "audio.mp3")
+            chunk_seconds = self._config.transcribe_chunk_seconds
+
+            if self._audio_splitter is not None:
+                audio_chunks = list(
+                    self._audio_splitter(
+                        audio_path, chunk_seconds, workdir / "chunks"
+                    )
+                )
+            elif self._audio_extractor is not None:
+                audio_chunks = [audio_path]
+            else:
+                audio_chunks = split_audio(
+                    audio_path, chunk_seconds, workdir / "chunks"
+                )
+
+            if not audio_chunks:
+                raise ProviderError("No audio chunks were produced for transcription.")
+
             client = self._gemini_client or self._build_gemini_client()
-            uploaded = client.files.upload(file=str(audio_path))
+
+            if len(audio_chunks) == 1:
+                self._report("Transcribing with Gemini")
+                return self._transcribe_gemini_chunk(
+                    client, audio_chunks[0], offset_seconds=0.0
+                )
+
+            all_segments: list[dict] = []
+            total = len(audio_chunks)
+            for index, chunk_path in enumerate(audio_chunks):
+                part = index + 1
+                self._report(f"Transcribing part {part}/{total} with Gemini")
+                offset = float(index * chunk_seconds)
+                part_segments = self._transcribe_gemini_chunk(
+                    client,
+                    chunk_path,
+                    offset_seconds=offset,
+                    part_label=f"part {part}/{total}",
+                )
+                all_segments.extend(part_segments)
+            return all_segments
+        except ProviderError:
+            raise
+        except Exception as exc:
+            raise ProviderError(f"Gemini transcription failed: {exc}") from exc
+        finally:
+            shutil.rmtree(workdir, ignore_errors=True)
+
+    def _transcribe_gemini_chunk(
+        self,
+        client,
+        chunk_path: Path,
+        offset_seconds: float,
+        part_label: str | None = None,
+    ) -> list[dict]:
+        uploaded = None
+        try:
+            uploaded = client.files.upload(file=str(chunk_path))
             self._wait_until_active(client, uploaded)
             response = client.models.generate_content(
                 model=self._config.gemini_model,
@@ -252,18 +307,24 @@ class TranscriptProvider(SummarizerProvider):
                     "response_schema": GEMINI_TRANSCRIBE_SCHEMA,
                 },
             )
-            return self._parse_gemini_segments(response.text or "")
+            segments = self._parse_gemini_segments(response.text or "")
+            if offset_seconds:
+                return [
+                    {"start": seg["start"] + offset_seconds, "text": seg["text"]}
+                    for seg in segments
+                ]
+            return segments
         except ProviderError:
             raise
         except Exception as exc:
-            raise ProviderError(f"Gemini transcription failed: {exc}") from exc
+            prefix = f"Gemini transcription {part_label} failed" if part_label else "Gemini transcription failed"
+            raise ProviderError(f"{prefix}: {exc}") from exc
         finally:
-            if uploaded is not None and client is not None:
+            if uploaded is not None:
                 try:
                     client.files.delete(name=uploaded.name)
                 except Exception:
                     pass
-            shutil.rmtree(workdir, ignore_errors=True)
 
     def _build_gemini_client(self):
         try:
@@ -315,10 +376,14 @@ class TranscriptProvider(SummarizerProvider):
             text = str(item.get("text", "")).strip()
             if not text:
                 continue
-            try:
-                start = max(0.0, float(item.get("start", 0.0)))
-            except (TypeError, ValueError):
-                start = 0.0
+            raw_time = item.get("start") if "start" in item else item.get("time", 0.0)
+            parsed = _time_to_seconds(raw_time)
+            if parsed is None:
+                try:
+                    parsed = float(raw_time)
+                except (TypeError, ValueError):
+                    parsed = 0.0
+            start = max(0.0, float(parsed))
             segments.append({"start": start, "text": text})
         return segments
 
