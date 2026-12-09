@@ -38,6 +38,28 @@ class TranscriptCache:
     def path_for(self, key: str) -> Path:
         return self.cache_dir / f"{key}.json"
 
+    @staticmethod
+    def part_key(key: str, part_index: int, chunk_seconds: int) -> str:
+        return f"{key}.chunk{chunk_seconds}.p{part_index:03d}"
+
+    def load_part(
+        self, key: str, part_index: int, chunk_seconds: int
+    ) -> list[dict] | None:
+        return self.load(self.part_key(key, part_index, chunk_seconds))
+
+    def save_part(
+        self, key: str, part_index: int, chunk_seconds: int, segments: list[dict]
+    ) -> Path | None:
+        return self.save(self.part_key(key, part_index, chunk_seconds), segments)
+
+    def clear_parts(self, key: str, chunk_seconds: int) -> None:
+        try:
+            pattern = f"{key}.chunk{chunk_seconds}.p*.json"
+            for part_file in self.cache_dir.glob(pattern):
+                part_file.unlink(missing_ok=True)
+        except OSError:
+            pass
+
     def load(self, key: str) -> list[dict] | None:
         target = self.path_for(key)
         try:

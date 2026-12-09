@@ -3,6 +3,7 @@
 import json
 import shutil
 import tempfile
+import time
 from pathlib import Path
 
 from src.ingestor.base import MediaAsset
@@ -19,6 +20,7 @@ from .base import (
 from .cache import TranscriptCache, compute_content_key
 from .chunking import chunk_segments
 from .qa import EvidenceChunk, JobEvidence
+from .retry import DEFAULT_RETRY_DELAYS, call_with_retry
 from .segmentation import extract_audio, split_audio
 
 GEMINI_TRANSCRIBE_PROMPT = """Transcribe all spoken audio verbatim in its original language, grouped into natural sentences or ~15-30 second segments.
@@ -89,6 +91,8 @@ class TranscriptProvider(SummarizerProvider):
         gemini_client=None,
         audio_extractor=None,
         audio_splitter=None,
+        retry_delays=None,
+        sleep=None,
     ):
         self._config = config
         self._transcriber = transcriber
@@ -97,6 +101,10 @@ class TranscriptProvider(SummarizerProvider):
         self._gemini_client = gemini_client
         self._audio_extractor = audio_extractor
         self._audio_splitter = audio_splitter
+        self._retry_delays = (
+            DEFAULT_RETRY_DELAYS if retry_delays is None else tuple(retry_delays)
+        )
+        self._sleep = sleep or time.sleep
 
     def summarize(self, asset: MediaAsset) -> SummaryResult:
         self.last_evidence = None
@@ -119,9 +127,16 @@ class TranscriptProvider(SummarizerProvider):
         if segments is not None:
             self._report("Using cached transcript")
         else:
-            transcriber = self._transcriber or self._default_transcriber
             try:
-                segments = list(transcriber(str(asset.path)) or [])
+                if self._transcriber is not None:
+                    segments = list(self._transcriber(str(asset.path)) or [])
+                else:
+                    segments = list(
+                        self._default_transcriber(
+                            str(asset.path), cache=cache, cache_key=cache_key
+                        )
+                        or []
+                    )
             except ProviderError:
                 raise
             except Exception as exc:
@@ -142,7 +157,11 @@ class TranscriptProvider(SummarizerProvider):
                     if str(self._segment_value(seg, "text", "")).strip()
                 ]
                 if normalized_for_cache:
-                    cache.save(cache_key, normalized_for_cache)
+                    saved = cache.save(cache_key, normalized_for_cache)
+                    if saved is not None:
+                        cache.clear_parts(
+                            cache_key, self._config.transcribe_chunk_seconds
+                        )
 
         chunks = chunk_segments(
             segments, max_chars=self._config.transcript_chunk_chars
@@ -252,16 +271,20 @@ class TranscriptProvider(SummarizerProvider):
             "timestamps": timestamps,
         }
 
-    def _default_transcriber(self, path: str):
+    def _default_transcriber(
+        self, path: str, cache: TranscriptCache | None = None, cache_key: str | None = None
+    ):
         if self._config.transcriber == "whisper":
             return self._whisper_transcriber(path)
         if self._config.transcriber == "gemini":
-            return self._gemini_transcriber(path)
+            return self._gemini_transcriber(path, cache=cache, cache_key=cache_key)
         raise ProviderError(
             f"Unsupported TRANSCRIBER: {self._config.transcriber}. Use 'gemini' or 'whisper'."
         )
 
-    def _gemini_transcriber(self, path: str):
+    def _gemini_transcriber(
+        self, path: str, cache: TranscriptCache | None = None, cache_key: str | None = None
+    ):
         if not self._config.gemini_api_key:
             raise ProviderError(
                 "GEMINI_API_KEY or GOOGLE_API_KEY is not set. Add one to .env."
@@ -300,6 +323,13 @@ class TranscriptProvider(SummarizerProvider):
             total = len(audio_chunks)
             for index, chunk_path in enumerate(audio_chunks):
                 part = index + 1
+                if cache is not None and cache_key is not None:
+                    cached_part = cache.load_part(cache_key, index, chunk_seconds)
+                    if cached_part is not None:
+                        self._report(f"Using cached part {part}/{total}")
+                        all_segments.extend(cached_part)
+                        continue
+
                 self._report(f"Transcribing part {part}/{total} with Gemini")
                 offset = float(index * chunk_seconds)
                 part_segments = self._transcribe_gemini_chunk(
@@ -308,6 +338,8 @@ class TranscriptProvider(SummarizerProvider):
                     offset_seconds=offset,
                     part_label=f"part {part}/{total}",
                 )
+                if cache is not None and cache_key is not None and part_segments:
+                    cache.save_part(cache_key, index, chunk_seconds, part_segments)
                 all_segments.extend(part_segments)
             return all_segments
         except ProviderError:
@@ -328,13 +360,28 @@ class TranscriptProvider(SummarizerProvider):
         try:
             uploaded = client.files.upload(file=str(chunk_path))
             self._wait_until_active(client, uploaded)
-            response = client.models.generate_content(
-                model=self._config.gemini_model,
-                contents=[GEMINI_TRANSCRIBE_PROMPT, uploaded],
-                config={
-                    "response_mime_type": "application/json",
-                    "response_schema": GEMINI_TRANSCRIBE_SCHEMA,
-                },
+
+            def _generate():
+                return client.models.generate_content(
+                    model=self._config.gemini_model,
+                    contents=[GEMINI_TRANSCRIBE_PROMPT, uploaded],
+                    config={
+                        "response_mime_type": "application/json",
+                        "response_schema": GEMINI_TRANSCRIBE_SCHEMA,
+                    },
+                )
+
+            def _on_retry(attempt: int, total_retries: int, delay: float, _exc: Exception):
+                label = f" {part_label}" if part_label else ""
+                self._report(
+                    f"Transcribing{label} with Gemini (retrying {attempt}/{total_retries} in {int(delay)}s)"
+                )
+
+            response = call_with_retry(
+                _generate,
+                delays=self._retry_delays,
+                sleep=self._sleep,
+                on_retry=_on_retry,
             )
             segments = self._parse_gemini_segments(response.text or "")
             if offset_seconds:
@@ -456,10 +503,17 @@ class TranscriptProvider(SummarizerProvider):
             ) from exc
 
         client = genai.Client(api_key=self._config.gemini_api_key)
-        response = client.models.generate_content(
-            model=self._config.gemini_model,
-            contents=prompt,
-            config={"response_mime_type": "application/json"},
+        response = call_with_retry(
+            lambda: client.models.generate_content(
+                model=self._config.gemini_model,
+                contents=prompt,
+                config={"response_mime_type": "application/json"},
+            ),
+            delays=self._retry_delays,
+            sleep=self._sleep,
+            on_retry=lambda a, t, d, _e: self._report(
+                f"Summarizing (retrying {a}/{t} in {int(d)}s)"
+            ),
         )
         return response.text or ""
 
