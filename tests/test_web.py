@@ -378,3 +378,102 @@ def test_index_fixes_control_contrast_and_shows_elapsed_seconds():
     assert "textarea" in html
     assert "color: #0f172a" in html
     assert "setInterval" in html
+
+
+def test_local_file_job_exposes_media_url_and_streams_video(tmp_path):
+    video = tmp_path / "lecture.mp4"
+    video.write_bytes(b"0123456789abcdef")
+
+    client = TestClient(create_app(service_factory=service_factory(output="SUMMARY")))
+    created = client.post(
+        "/api/jobs",
+        json={"source": str(video), "mode": "transcript", "output_format": "markdown"},
+    )
+    assert created.status_code == 200
+    job_id = created.json()["job_id"]
+    assert created.json()["media_url"] == f"/api/jobs/{job_id}/media"
+
+    wait_for_job(client, job_id)
+
+    media_resp = client.get(f"/api/jobs/{job_id}/media")
+    assert media_resp.status_code == 200
+    assert media_resp.content == b"0123456789abcdef"
+
+    range_resp = client.get(
+        f"/api/jobs/{job_id}/media", headers={"Range": "bytes=0-3"}
+    )
+    assert range_resp.status_code == 206
+    assert range_resp.content == b"0123"
+
+
+def test_media_endpoint_returns_404_for_missing_url_or_non_video(tmp_path):
+    secret = tmp_path / "notes.txt"
+    secret.write_text("not a video", encoding="utf-8")
+
+    client = TestClient(create_app(service_factory=service_factory(output="SUMMARY")))
+    assert client.get("/api/jobs/nonexistent/media").status_code == 404
+
+    url_job = client.post(
+        "/api/jobs",
+        json={
+            "source": "https://youtu.be/dQw4w9WgXcQ",
+            "mode": "transcript",
+            "output_format": "markdown",
+        },
+    ).json()
+    assert url_job["media_url"] is None
+    assert client.get(f"/api/jobs/{url_job['job_id']}/media").status_code == 404
+
+    non_video_job = client.post(
+        "/api/jobs",
+        json={"source": str(secret), "mode": "transcript", "output_format": "markdown"},
+    ).json()
+    assert non_video_job["media_url"] is None
+    assert client.get(f"/api/jobs/{non_video_job['job_id']}/media").status_code == 404
+
+
+def test_index_includes_video_studio_and_spanish_ui():
+    client = TestClient(create_app())
+    html = client.get("/").text
+
+    assert 'lang="es"' in html
+    assert 'id="video-stage"' in html
+    assert 'id="video-player"' in html
+    assert 'role="tablist"' in html
+    assert "youtube-nocookie.com/embed/" in html
+    assert "createObjectURL" in html
+    assert "seekVideo" in html
+    assert 'rel="icon"' in html
+    assert 'id="video-chapters"' in html
+    assert 'id="error-panel"' in html
+
+
+def test_favicon_and_health_alias_do_not_404():
+    client = TestClient(create_app())
+    assert client.get("/health").status_code == 200
+    assert client.get("/health").json() == {"status": "ok"}
+    fav = client.get("/favicon.ico")
+    assert fav.status_code == 200
+    assert "svg" in fav.headers["content-type"]
+
+
+def test_find_media_bin_dir_discovers_winget_ffmpeg(tmp_path):
+    from src.web.app import _find_media_bin_dir
+
+    bin_dir = (
+        tmp_path
+        / "Microsoft"
+        / "WinGet"
+        / "Packages"
+        / "Gyan.FFmpeg_test"
+        / "ffmpeg-9.1"
+        / "bin"
+    )
+    bin_dir.mkdir(parents=True)
+    (bin_dir / "ffprobe.exe").write_bytes(b"exe")
+    (bin_dir / "ffmpeg.exe").write_bytes(b"exe")
+
+    found = _find_media_bin_dir(local_app_data=tmp_path)
+    assert found == bin_dir
+
+
