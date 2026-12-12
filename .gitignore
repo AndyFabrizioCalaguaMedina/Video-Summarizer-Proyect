@@ -8,3 +8,7 @@ __pycache__/
 *.py[cod]
 .pytest_cache/
 .env
+# Local AI runtime state
+.atl/
+.gemini/
+.impeccable/
