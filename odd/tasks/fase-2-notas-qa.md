@@ -23,10 +23,10 @@ Test runner: `.venv\Scripts\python.exe -m pytest -q`; JS formatter tests run wit
 
 | ID | Specs | Route | Status | Evidence |
 | --- | --- | --- | --- | --- |
-| T1 | S1-S5 | delegated (antigravity) | pending | RED tests fail for the expected reason |
-| T2 | S1-S5 | delegated (antigravity) | pending | implementation GREEN, focused tests |
-| T3 | S6 | delegated (antigravity) | pending | full suite 150+ passed, summary download intact |
-| T4 | all | orchestrator | pending | semgrep, osv-scanner, Impeccable, TestSprite fallback, `docs/fase-2-evidencia.md` |
+| T1 | S1-S5 | delegated (antigravity) | done | `9 failed, 29 passed` reproduced on a `945a2ad` worktree with only the new tests |
+| T2 | S1-S5 | delegated (antigravity) | done | `8177993`; `159 passed in 3.59s` |
+| T3 | S6 | delegated (antigravity) | done | summary download, CLI and `/ask` untouched; suite 150 pre-existing tests still green |
+| T4 | all | orchestrator | done | semgrep 0 findings, OSV resolved env clean, Impeccable 0 deterministic findings, TestSprite limitation declared, `docs/fase-2-evidencia.md` |
 
 ## Log
 
@@ -55,3 +55,17 @@ Test runner: `.venv\Scripts\python.exe -m pytest -q`; JS formatter tests run wit
 - Versions: Python 3.12.10, fastapi 0.165.2, starlette 1.10.0, pydantic 2.14.4.
 - Context7 (`/websites/fastapi_tiangolo`, no indexed 0.165.2 docs, current served): `FileResponse(path, filename, content_disposition_type="attachment")` exists and streams a file from disk. Decision: not used. The export has no file on disk; it is browser session state, and criterion 3 forbids persistence. Reusing the existing `Blob` + anchor pattern is the smaller, localized change. Discarded alternative: a server endpoint that formats notes, because it adds request surface and breaks if the in-memory job is gone after a restart.
 - Available: node v22.21.0, Impeccable skill at `C:\Users\USUARIO\.gemini\skills\impeccable`. Missing: semgrep, osv-scanner (winget has `Google.OSVScanner 2.7.1`), no browser automation (no playwright/selenium/Chrome/Edge), TestSprite MCP not configured.
+
+### L4 — Delegated implementation and independent verification (2026-12-14)
+
+- Antigravity wrote `src/web/notes.js`, the `src/web/app.py` panel/state/handler/embed, `tests/test_web.py` and `tests/test_notes_export.py`. Orchestrator reviewed the whole diff before accepting it.
+- Independent RED, not trusting the agent's report: `git worktree add --detach <tmp> 945a2ad`, copied only the two test files, ran pytest → `9 failed, 29 passed in 6.32s`. `test_web.py` fails on `assert 'id="download-notes"' in panel_qa_html`; `test_notes_export.py` fails because `src/web/notes.js` and the formatter do not exist. Cause is missing behavior, not environment.
+- GREEN: `8177993` (+462 / −1), full suite `159 passed in 3.59s`.
+- Browser verification added as `tools/probe_notes_export.py` (Playwright 1.66 + Chromium, installed as optional tooling outside `requirements*.txt`): stubbed `/ask` and `/api/jobs/{id}`, so no provider and no video. Observed `api calls during export: 0`, filename `notas-preguntas.md`, first line `# Notas de preguntas`, chronological order, exact `Sin citas en el video.`, Enter-key download, and reset after `poll()` on a new job. Export bytes 347.
+- Probe pitfall recorded: the first version counted *every* `fetch`, and Playwright's own `UtilityScript.evaluate` produced one `fetch(null)`. Counting was narrowed to URLs containing `/api/`, which is the spec's S4 claim; the false positive was instrumentation, not app behavior.
+- UI state pitfall: `#result-card` starts `display:none`, so the export button has zero size until `setStudyState('ready')`. The probe now drives the real state machine (`openStudioMode(); setStudyState('ready'); activateTab('qa', false)`) instead of forcing visibility.
+- semgrep 1.189.0, `p/default`, same excludes on base and final: 442 rules / 31 files / **0 findings**. OSV-Scanner 2.7.1: manifest minimums carry pre-existing advisories (`python-multipart>=0.0.9`, `certifi`), resolved env (58 packages) **No issues found**.
+- Impeccable: `detect --cdp` against the rendered page in the answered state and `detect --changed` → 0 deterministic findings. Manual review of the modified bar: native button, `aria-hidden` icon, `role="status"` + `aria-live="polite"`, inherited `:focus-visible`, 38 px fine-pointer / 48 px `pointer: coarse`, `#094a3e` on `#e2f2ee`, distinct from `#download`. One P3 left unfixed on purpose: three literal tints in the button's border/hover/active, consistent with existing literals in the same file; fixing only this button would create inconsistency and touches neither a11y nor behavior.
+- TestSprite not executed: no MCP and no account in this environment. Declared as a limitation in `docs/fase-2-evidencia.md`, with the equivalent cases run locally. Local runs do not substitute for TestSprite.
+- Leftover process from the agent's session: `uvicorn` (PID 23544) plus two python children started 2026-12-08 23:23, listening on `127.0.0.1:8001`. Reported, not killed — they are not this branch's work and killing them is a separate user decision.
+- Engram mirror: **pending**. `mem_save` on topic `odd/fase-2-notas-qa/tasks` is refused with `foreign-project` ("could not resolve an authoritative OpenCode runtime session"), while `mem_current_project` resolves `C:\Repositorios\Prueba01` → `prueba01` from `git_remote`. Local document is authoritative; retry the mirror from a session with a valid runtime binding.
