@@ -1678,6 +1678,57 @@ INDEX_HTML = r"""<!doctype html>
       color: var(--accent-ink);
     }
 
+    /* Q&A Notes Export Bar */
+    .qa-notes-bar {
+      display: flex;
+      flex-direction: column;
+      align-items: flex-start;
+      gap: 0.55rem;
+      padding-block-end: 0.8rem;
+      margin-block-end: 0.8rem;
+      border-block-end: 1px solid var(--border);
+    }
+
+    .btn-notes-export {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 0.45rem;
+      min-block-size: 38px;
+      padding: 0.45rem 0.9rem;
+      border: 1px solid #9dc9bd;
+      border-radius: var(--radius-sm);
+      background: var(--accent-soft);
+      color: var(--accent-ink);
+      font-size: 0.875rem;
+      font-weight: 600;
+      cursor: pointer;
+      transition: background-color 150ms var(--ease-out), border-color 150ms var(--ease-out);
+    }
+
+    .btn-notes-export:hover {
+      background: #d0ebe4;
+      border-color: var(--accent);
+    }
+
+    .btn-notes-export:active {
+      background: #bfe3da;
+    }
+
+    .qa-notes-status {
+      inline-size: 100%;
+      padding: 0.5rem 0.75rem;
+      border-radius: var(--radius-sm);
+      background: var(--warn-bg);
+      border: 1px solid var(--warn-border);
+      color: var(--warn-ink);
+      font-size: 0.84rem;
+      font-weight: 600;
+      line-height: 1.4;
+    }
+
+    .qa-notes-status:empty { display: none; }
+
     #qa-answers {
       list-style: none;
       padding: 0;
@@ -1840,6 +1891,7 @@ INDEX_HTML = r"""<!doctype html>
       textarea,
       .btn-primary,
       .btn-secondary,
+      .btn-notes-export,
       .tab-btn {
         min-block-size: 48px;
       }
@@ -1855,6 +1907,7 @@ INDEX_HTML = r"""<!doctype html>
 
     @media (forced-colors: active) {
       .btn-primary,
+      .btn-notes-export,
       .tab-btn[aria-selected="true"],
       .speed-btn[aria-pressed="true"],
       .ts-chip {
@@ -2120,6 +2173,18 @@ INDEX_HTML = r"""<!doctype html>
             </div>
 
             <div id="panel-qa" role="tabpanel" aria-labelledby="tab-qa" hidden>
+              <div class="qa-notes-bar">
+                <button id="download-notes" class="btn-notes-export" type="button">
+                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path>
+                    <polyline points="14 2 14 8 20 8"></polyline>
+                    <line x1="8" y1="13" x2="16" y2="13"></line>
+                    <line x1="8" y1="17" x2="13" y2="17"></line>
+                  </svg>
+                  <span>Descargar notas de preguntas (.md)</span>
+                </button>
+                <div id="download-notes-status" class="qa-notes-status" role="status" aria-live="polite"></div>
+              </div>
               <div id="qa-empty" class="qa-empty">
                 <h3>Haz preguntas mientras ves el video</h3>
                 <p>Cada respuesta se apoya en la transcripción real con citas textuales y marcas de tiempo en las que puedes hacer clic para ver el instante exacto.</p>
@@ -2153,6 +2218,7 @@ INDEX_HTML = r"""<!doctype html>
   </main>
 
   <script>
+    /* __NOTES_FORMATTER_JS__ */
     const form = document.getElementById('form');
     const sourceInputEl = document.getElementById('source');
     const fileInputEl = document.getElementById('file');
@@ -2210,6 +2276,8 @@ INDEX_HTML = r"""<!doctype html>
     const panelQa = document.getElementById('panel-qa');
     const qaCountEl = document.getElementById('qa-count');
     const qaEmptyEl = document.getElementById('qa-empty');
+    const downloadNotesBtn = document.getElementById('download-notes');
+    const downloadNotesStatusEl = document.getElementById('download-notes-status');
     const qaForm = document.getElementById('qa-form');
     const qaQuestion = document.getElementById('qa-question');
     const qaSubmit = document.getElementById('qa-submit');
@@ -2227,6 +2295,7 @@ INDEX_HTML = r"""<!doctype html>
     let activeYoutubeId = null;
     let seekFeedbackTimer = null;
     let qaAnswerCount = 0;
+    let qaNotes = [];
 
     const STAGE_LABELS = {
       'Uploading file': 'Subiendo archivo de video',
@@ -2987,9 +3056,11 @@ INDEX_HTML = r"""<!doctype html>
           downloadLabel.textContent = currentFormat === 'json' ? 'Descargar .json' : 'Descargar .md';
           qaAnswers.textContent = '';
           qaAnswerCount = 0;
+          qaNotes = [];
           qaCountEl.textContent = '0';
           qaEmptyEl.hidden = false;
           qaError.textContent = '';
+          downloadNotesStatusEl.textContent = '';
           setStudyState('ready');
           activateTab('summary', false);
 
@@ -3027,6 +3098,21 @@ INDEX_HTML = r"""<!doctype html>
       const link = document.createElement('a');
       link.href = URL.createObjectURL(blob);
       link.download = 'summary.' + extension;
+      link.click();
+      URL.revokeObjectURL(link.href);
+    });
+
+    downloadNotesBtn.addEventListener('click', () => {
+      const markdown = formatQaNotesMarkdown(qaNotes);
+      if (!markdown) {
+        downloadNotesStatusEl.textContent = 'Aún no hay notas para descargar. Haz una pregunta para generarlas.';
+        return;
+      }
+      downloadNotesStatusEl.textContent = '';
+      const blob = new Blob([markdown], { type: 'text/markdown;charset=utf-8' });
+      const link = document.createElement('a');
+      link.href = URL.createObjectURL(blob);
+      link.download = 'notas-preguntas.md';
       link.click();
       URL.revokeObjectURL(link.href);
     });
@@ -3084,8 +3170,18 @@ INDEX_HTML = r"""<!doctype html>
         const data = await res.json();
         const item = buildQaItem(question, data);
         pendingLi.replaceWith(item);
+        qaNotes.push({
+          question,
+          answer: data.answer || '',
+          citations: Array.isArray(data.citations)
+            ? data.citations.map((c) => ({ time: c.time || '', quote: c.quote || '' }))
+            : [],
+          grounding: data.grounding,
+          found: data.found,
+        });
         qaAnswerCount += 1;
         qaCountEl.textContent = String(qaAnswerCount);
+        downloadNotesStatusEl.textContent = '';
         qaQuestion.value = '';
       } catch (err) {
         pendingLi.remove();
@@ -3101,7 +3197,10 @@ INDEX_HTML = r"""<!doctype html>
   </script>
 </body>
 </html>
-"""
+""".replace(
+    "/* __NOTES_FORMATTER_JS__ */",
+    (Path(__file__).resolve().parent / "notes.js").read_text(encoding="utf-8"),
+)
 
 
 app = create_app()

@@ -477,3 +477,37 @@ def test_find_media_bin_dir_discovers_winget_ffmpeg(tmp_path):
     assert found == bin_dir
 
 
+def test_index_includes_qa_notes_export_control_and_embedded_formatter():
+    client = TestClient(create_app())
+    html = client.get("/").text
+
+    panel_qa_pos = html.index('id="panel-qa"')
+    qa_section_pos = html.index('id="qa-section"')
+    panel_qa_html = html[panel_qa_pos:qa_section_pos]
+
+    assert 'id="download-notes"' in panel_qa_html
+    assert 'type="button"' in panel_qa_html
+    assert "Descargar notas de preguntas (.md)" in panel_qa_html
+    assert 'aria-live="polite"' in panel_qa_html
+
+    assert (
+        "Aún no hay notas para descargar. Haz una pregunta para generarlas." in html
+    )
+    assert "notas-preguntas.md" in html
+    assert "function formatQaNotesMarkdown" in html
+    assert "<script src=" not in html.lower()
+    assert "notes.js" not in html.lower()
+
+    for forbidden_persistence in (
+        "localStorage",
+        "sessionStorage",
+        "indexedDB",
+        "document.cookie",
+    ):
+        assert forbidden_persistence not in html
+
+    assert 'id="download"' in html
+    assert "'summary.' + extension" in html
+
+
+
