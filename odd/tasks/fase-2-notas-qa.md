@@ -1,0 +1,57 @@
+# Fase 2 — Descargar notas de preguntas (.md)
+
+Objective: let Andy's team share what they learned about a video by exporting the active Q&A conversation as a Markdown file with timestamps and verbatim citations, without any new model call.
+Branch: `fase-2/notas-qa`, created from fase-1 delivery SHA `945a2ad`.
+Delivery: one branch, work-unit commits, plus `docs/fase-2-evidencia.md`.
+Test runner: `.venv\Scripts\python.exe -m pytest -q`; JS formatter tests run with `node` (v22 available) and skip cleanly when node is absent.
+
+## Specs
+
+**S1 — Export control in the Q&A panel.** `src/web/app.py` renders, inside `#panel-qa` and next to the existing conversation, a native `<button type="button" id="download-notes">` whose visible label is exactly `Descargar notas de preguntas (.md)`. It is a real button (keyboard focusable, activated by Enter/Space), it is clearly distinct from the existing summary download `#download`, and it stays visible when there are no notes yet.
+
+**S2 — Content and order.** Clicking with at least one completed answer downloads a UTF-8 Markdown file named exactly `notas-preguntas.md` whose first line is exactly `# Notas de preguntas`. Entries appear in conversation order (oldest first). Each entry contains the question verbatim, the answer verbatim, and every citation already returned by `POST /api/jobs/{id}/ask` rendered as a bullet with its timestamp and its verbatim quote. An answer with no citations carries the exact line `Sin citas en el video.` An answer returned with `found: false` carries the exact line `No aparece en el video.` An answer with `grounding: "summary"` carries the exact line `Basado en el resumen del video.` Inferences are never rendered as citations.
+
+**S3 — Exclusion and job isolation.** Pending answers (the `qa-item-pending` placeholder) and failed answers are never exported. When a new job completes, the previous conversation is discarded together with its notes, so two jobs never mix. With zero exportable answers the click downloads no file and shows the exact message `Aún no hay notas para descargar. Haz una pregunta para generarlas.` in a visible, `aria-live` region. The file never contains local filesystem paths, API keys, environment values, or the full transcript.
+
+**S4 — No network, no persistence.** Exporting performs no `fetch` to `/ask` or to any endpoint, makes no provider call, and does not reprocess the video. The notes come only from browser state of the current session: no `localStorage`, `sessionStorage`, IndexedDB, cookie, or server write is added. Probe: wrap `window.fetch`, export, and observe zero calls.
+
+**S5 — Content, not active HTML.** Questions, answers, and quotes are treated as text. Markdown-significant and HTML-significant characters in those fields are neutralized so an answer containing `<script>alert(1)</script>` cannot become active markup in the downloaded file. No model output is inserted as raw HTML.
+
+**S6 — Regressions and zero-asset constraint.** The existing summary download still produces the same `summary.md` / `summary.json` content, the CLI and `POST /api/jobs/{id}/ask` keep their behavior, all 150 pre-existing tests still pass, and the served page keeps zero external scripts, fonts, or CDNs. If the formatter lives in its own file for testability, it is embedded into the served HTML at import time and is never fetched by the browser.
+
+## Tasks
+
+| ID | Specs | Route | Status | Evidence |
+| --- | --- | --- | --- | --- |
+| T1 | S1-S5 | delegated (antigravity) | pending | RED tests fail for the expected reason |
+| T2 | S1-S5 | delegated (antigravity) | pending | implementation GREEN, focused tests |
+| T3 | S6 | delegated (antigravity) | pending | full suite 150+ passed, summary download intact |
+| T4 | all | orchestrator | pending | semgrep, osv-scanner, Impeccable, TestSprite fallback, `docs/fase-2-evidencia.md` |
+
+## Log
+
+### L1 — User request (2026-12-14)
+
+> ok acuerdate que tu eres el orquestador y yo soy andy ok , no te olvides de analizar y utilzar todas la herramientas posibles segun lo que me estan pidieno tu orquestas y antigravity trabaja 'C:\Users\USUARIO\Downloads\Documentos\fase-2-capacitacion.md'
+
+### L2 — Assigned consigna, verbatim (fase-2-capacitacion.md)
+
+> ### Andy · Notas de reunión con marcas de tiempo en Video Summarizer
+>
+> **Objetivo:** que el equipo pueda compartir lo que averiguó sobre una reunión técnica y volver al momento citado. La app ya descarga el resumen con marcas de tiempo; agrega **«Descargar notas de preguntas (.md)»** al panel de Q&A en `src/web/app.py`, reutilizando las respuestas y el patrón de descarga que ya existen.
+>
+> **Aceptación obligatoria:**
+>
+> 1. La descarga incluye, en orden de conversación, las preguntas y respuestas completadas del trabajo activo y las marcas de tiempo y citas textuales que ya devolvió el Q&A. Una respuesta sin citas se identifica como tal; no inventes referencias ni presentes inferencias como citas. Una respuesta fallida o aún pendiente no se exporta.
+> 2. Si todavía no hay respuestas exportables, la acción no descarga un archivo vacío y explica cómo habilitarla. Al cambiar de trabajo no se mezclan conversaciones. El archivo no incluye rutas locales, claves ni la transcripción completa; trata las entradas y respuestas como contenido, no como HTML activo.
+> 3. Exportar no invoca `/ask`, no vuelve a llamar al proveedor ni reprocesa el video. Basta con el estado del navegador de la sesión actual: no agregues persistencia. Conserva la descarga de resúmenes y el comportamiento previo de CLI y Q&A.
+>
+> **Demostración:** con un clip sintético, simula una respuesta con cita y otra sin cita y descarga ambas. Verifica el archivo, una sesión vacía y el cambio de trabajo. Usa TestSprite con respuestas predecibles, sin llamadas al proveedor; comprueba localmente que descargar no dispara solicitudes a `/ask`. Con Impeccable revisa que se distingan las descargas de resumen y de notas y que sean accesibles mediante teclado.
+
+### L3 — Baseline and environment (2026-12-14)
+
+- Fase-1 SHA fixed: `945a2ad` (`origin/feature/video-summarizer-cli`), zero commits ahead at start.
+- Baseline before any edit: `150 passed in 6.31s`.
+- Versions: Python 3.12.10, fastapi 0.165.2, starlette 1.10.0, pydantic 2.14.4.
+- Context7 (`/websites/fastapi_tiangolo`, no indexed 0.165.2 docs, current served): `FileResponse(path, filename, content_disposition_type="attachment")` exists and streams a file from disk. Decision: not used. The export has no file on disk; it is browser session state, and criterion 3 forbids persistence. Reusing the existing `Blob` + anchor pattern is the smaller, localized change. Discarded alternative: a server endpoint that formats notes, because it adds request surface and breaks if the in-memory job is gone after a restart.
+- Available: node v22.21.0, Impeccable skill at `C:\Users\USUARIO\.gemini\skills\impeccable`. Missing: semgrep, osv-scanner (winget has `Google.OSVScanner 2.7.1`), no browser automation (no playwright/selenium/Chrome/Edge), TestSprite MCP not configured.
