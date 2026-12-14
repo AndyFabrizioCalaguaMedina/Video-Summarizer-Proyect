@@ -11,6 +11,7 @@
 | SHA del cambio de código | `8177993` |
 | SHA final de la rama | el tip de `fase-2/notas-qa` (`git rev-parse HEAD`); el commit de evidencia se agrega después del código |
 | Rama | `fase-2/notas-qa` |
+| Pull request | https://github.com/AndyFabrizioCalaguaMedina/Video-Summarizer-Proyect/pull/2 (base `main`, head `fase-2/notas-qa`) |
 | Especificación ODD | `odd/tasks/fase-2-notas-qa.md` (S1–S6, T1–T4) |
 
 El diff de código se obtiene con:
